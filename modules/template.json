@@ -1,0 +1,16 @@
+{
+    "ftp": {
+        "host": "",
+        "port": null,
+        "user": "",
+        "password": "",
+        "directory": ""
+    },
+    "mqtt": {
+        "broker": "",
+        "port": null,
+        "client_id": "",
+        "topic": "",
+        "access_token": ""
+    }
+}
