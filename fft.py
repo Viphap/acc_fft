@@ -13,6 +13,7 @@ class FFT:
     self.file_batches = file_batches  # Number of batches of 30 files to fetch (None for infinite)
     os.makedirs(in_dir + 'data', exist_ok=True)
     self.filter_filenames = []
+    
   def file_check(self):
     path = self.in_dir + 'tracking.txt'
     if not os.path.exists(path):
@@ -63,16 +64,20 @@ class FFT:
     print(f"Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
 
 
-  def merge_files(self, segment_size):
+  def merge_files(self, segment_size, preserve_existing=True):
     segment_dir = self.in_dir + 'segment'
     os.makedirs(segment_dir, exist_ok=True)
     
-    # Delete all existing segment files before processing
-    if os.path.exists(segment_dir):
+    # Only delete existing segment files if preserve_existing is False
+    if not preserve_existing and os.path.exists(segment_dir):
       for file in os.listdir(segment_dir):
         if file.endswith('.csv'):
           os.remove(os.path.join(segment_dir, file))
       print(f"Cleaned up existing segment files in {segment_dir}")
+    elif preserve_existing and os.path.exists(segment_dir):
+      existing_files = [f for f in os.listdir(segment_dir) if f.endswith('.csv')]
+      if existing_files:
+        print(f"Preserving {len(existing_files)} existing segment files in {segment_dir}")
 
     for i in range(0, len(self.filter_filenames), segment_size):
       segment_files = self.filter_filenames[i : i+segment_size]
@@ -124,7 +129,7 @@ class FFT:
     for file in self.filter_filenames:
       os.unlink(file)
 
-  def compute_fft(self, sampling_rate=100, freq_min=0.5, freq_max=1.0, output_a="output_a.csv", output_f="output_f.csv", save_plots=True):
+  def compute_fft(self, sampling_rate=100, freq_min=0.5, freq_max=1.0, output_a="output_a.csv", output_f="output_f.csv", save_plots=True, reprocess_all=False):
     """
     Compute FFT analysis on segment files.
     
@@ -135,6 +140,7 @@ class FFT:
         output_a (str): Output CSV file path for amplitudes (default: "output_a.csv")
         output_f (str): Output CSV file path for frequencies (default: "output_f.csv")
         save_plots (bool): Whether to save plots to plots folder (default: True)
+        reprocess_all (bool): Whether to reprocess all data in segment folder (default: False)
     """
     segment_dir = self.in_dir + 'segment'
     
@@ -149,6 +155,14 @@ class FFT:
     if not all_csv_files:
       print("No CSV files found in segment directory.")
       return None
+    
+    # If reprocessing all data, clear existing output files
+    if reprocess_all:
+      if os.path.exists(output_a):
+        os.remove(output_a)
+      if os.path.exists(output_f):
+        os.remove(output_f)
+      print("Cleared existing output files for reprocessing")
     
     # Initialize a dictionary to store the results
     fft_results = {}
@@ -197,19 +211,21 @@ class FFT:
         amplitudes = np.abs(fft_result)[:n // 2] / n
         
         # Filter frequencies and corresponding amplitudes between freq_min and freq_max
-        mask = (freq >= freq_min) & (freq <= freq_max)
-        filtered_freq = freq[mask]
-        filtered_amplitudes = amplitudes[mask]
+        # Only apply frequency filtering to specific columns
+        if 'SC' in column or 'HL_var_1' in column or 'HL_var_2' in column:
+          mask = (freq >= freq_min) & (freq <= freq_max)
+          filtered_freq = freq[mask]
+          filtered_amplitudes = amplitudes[mask]
+        else:
+          # For other columns, use full frequency range
+          filtered_freq = freq
+          filtered_amplitudes = amplitudes
         
         # Find the maximum amplitude and its corresponding frequency in the filtered range
         if len(filtered_amplitudes) > 0:
           max_amplitude_idx = np.argmax(filtered_amplitudes)
           max_frequency = filtered_freq[max_amplitude_idx]
           max_amplitude = filtered_amplitudes[max_amplitude_idx]
-        else:
-          max_frequency = np.nan
-          max_amplitude = np.nan
-          print(f"   ⚠️ No frequencies found between {freq_min}Hz and {freq_max}Hz for column '{column}'.")
         
         fft_results[filename][column + '_freq'] = max_frequency
         fft_results[filename][column + '_amp'] = max_amplitude
@@ -236,7 +252,9 @@ class FFT:
           plt.ylabel('Amplitude')
           plt.grid(True, alpha=0.3)
           plt.legend()
-          plt.xlim(freq_min, freq_max)
+          # Only limit x-axis for specific columns
+          if 'SC' in column or 'HL_var_1' in column or 'HL_var_2' in column:
+            plt.xlim(freq_min, freq_max)
           
           # Save plot
           plt.savefig(plot_path, dpi=300, bbox_inches='tight')
@@ -296,8 +314,8 @@ if __name__ == "__main__":
 
   fft = FFT(in_dir, 1)
   fft.ftp_fetch(credentials)
-  fft.merge_files(30)
-  df = fft.compute_fft()
+  fft.merge_files(30, preserve_existing=True)  # preserve_existing=True keeps all segment data
+  df = fft.compute_fft(save_plots=False, reprocess_all=False)  # Set reprocess_all=True to recompute FFT for all segment data
 
   with open("control.json", "r") as f:
     control = json.load(f)
