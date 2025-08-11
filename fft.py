@@ -759,7 +759,7 @@ if __name__ == "__main__":
                 freq_max=freq_max,
                 output_a=output_a,
                 output_f=output_f,
-                save_plots=True,
+                save_plots=control.get("save_plots", False),
                 reprocess_all=reprocess_all,
             )
             
