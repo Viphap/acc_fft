@@ -5,3 +5,5 @@ control.json
 plots/
 segment/
 data/
+output_a_*.csv
+output_f_*.csv

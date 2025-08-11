@@ -11,6 +11,23 @@
         "port": null,
         "client_id": "",
         "topic": "",
-        "access_token": ""
-    }
+        "access_token": {
+            "acc_fft_01": "",
+            "acc_fft_11": ""
+        }
+    },
+    "mode": {
+        "01": {
+            "min": 0.5,
+            "max": 1.0
+        },
+        "11": {
+            "min": 9.196,
+            "max": 10.164
+        }
+    },
+    "mode_to_process": [1, 11],
+    "n_files": 90,
+    "n_batches": 1,
+    "reprocess_all": true
 }
