@@ -101,6 +101,10 @@ class FFT:
         # Check tracking file to determine which files to download
         self.file_check()  # This must set self.filter_filenames
 
+        if len(self.filter_filenames) != 90:
+            print(f"   ⚠️ Found {len(self.filter_filenames)} newer files, but expected 90")
+            return False
+
         # Download filtered files
         if self.filter_filenames:
             print(f"⬇️ Downloading {len(self.filter_filenames)} files...")
@@ -121,6 +125,7 @@ class FFT:
 
         ftp.quit()
         print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
+        return True
 
     def merge_files(self, preserve_existing=True):
         segment_dir = self.in_dir + "segment"
@@ -699,11 +704,13 @@ if __name__ == "__main__":
     while True:
         # Fetch new files
         print(f"\n=== Processing Batch {batch_count + 1} ===")
-        fft.ftp_fetch(credentials)
+        if not fft.ftp_fetch(credentials):
+            print("⚠️ Not enough files. Stopping processing.")
+            break
         
         # Check if any new files were found
         if not fft.filter_filenames:
-            print("No new files found. Stopping processing.")
+            print("⚠️ No new files found. Stopping processing.")
             break
             
         # Merge files for this batch
