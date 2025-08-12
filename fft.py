@@ -801,127 +801,130 @@ if __name__ == "__main__":
         else:
             print(f"Completed batch {batch_count}/{n_batches}, continuing...")
     
-    # After all batch processing is complete, publish accumulated data from CSV files to MQTT
-    print(f"\n=== Publishing accumulated data from CSV files to MQTT ===")
-        
-    # Publish to MQTT using mode-specific output files
-    try:
-        for mode_code in modes_to_process:
-            output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
-
-            # Determine client_id and token per mode
-            access_token_cfg = control["mqtt"].get("access_token")
-            if isinstance(access_token_cfg, dict):
-                device_client_id = f"acc_fft_{mode_code}"
-                device_token = access_token_cfg.get(device_client_id)
-            else:
-                device_client_id = control["mqtt"].get("client_id", f"acc_fft_{mode_code}")
-                device_token = access_token_cfg
-
-            if not device_token:
-                print(f"No access token configured for mode {mode_code}, skipping MQTT publish")
-                continue
-
-            # Check if CSV files exist before attempting to publish
-            files_exist = all(os.path.exists(file) for file in output_files)
-            if not files_exist:
-                print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
-                continue
-
-            print(f"Publishing data for mode {mode_code} from CSV files...")
-
-            mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=device_client_id)
-            mqtt_client.username_pw_set(device_token, None)
-            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
-            mqtt_client.loop_start()
-
-            # Get last published timestamp for this mode
-            last_published_key = f"last_published_{mode_code}"
-            last_published = control.get("mqtt", {}).get(last_published_key, None)
+    if control["mqtt"]["enabled"]:
+        # After all batch processing is complete, publish accumulated data from CSV files to MQTT
+        print(f"\n=== Publishing accumulated data from CSV files to MQTT ===")
             
-            latest_published_timestamp = None
+        # Publish to MQTT using mode-specific output files
+        try:
+            for mode_code in modes_to_process:
+                output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
 
-            for file in output_files:
-                try:
-                    df = pd.read_csv(file)
-                    df.set_index("Timestamp", inplace=True)
-                    df.index = pd.to_datetime(df.index)
-                    
-                    # Filter data to only include records after the last published timestamp
-                    if last_published:
-                        last_published_dt = pd.to_datetime(last_published)
-                        df = df[df.index > last_published_dt]
-                        print(f"Filtering {file}: found {len(df)} new records after {last_published}")
-                    else:
-                        print(f"No previous publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
-                    
-                    if df.empty:
-                        print(f"No new data to publish from {file}")
-                        continue
+                # Determine client_id and token per mode
+                access_token_cfg = control["mqtt"].get("access_token")
+                if isinstance(access_token_cfg, dict):
+                    device_client_id = f"acc_fft_{mode_code}"
+                    device_token = access_token_cfg.get(device_client_id)
+                else:
+                    device_client_id = control["mqtt"].get("client_id", f"acc_fft_{mode_code}")
+                    device_token = access_token_cfg
 
-                    # Convert index back to string format for publishing
-                    df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
+                if not device_token:
+                    print(f"No access token configured for mode {mode_code}, skipping MQTT publish")
+                    continue
 
-                    # Columns already have _amp or _freq suffixes from the file
-                    print(f"Publishing {len(df)} new records from {file}")
+                # Check if CSV files exist before attempting to publish
+                files_exist = all(os.path.exists(file) for file in output_files)
+                if not files_exist:
+                    print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
+                    continue
 
-                    published_count = 0
-                    for index, row in df.iterrows():
-                        message = {
-                            "ts": int((pd.to_datetime(index).timestamp()) * 1000),
-                            "values": {
-                                "timestamp": (
-                                    pd.to_datetime(index)
-                                    + pd.Timedelta(hours=7, minutes=4, seconds=29)
-                                ).strftime("%Y-%m-%d %H:%M:%S"),
-                                **{col: float(row[col]) for col in row.index},
-                            },
-                        }
-                        result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
-                        result.wait_for_publish()
-                        
-                        if result.is_published():
-                            published_count += 1
-                            # Track the latest timestamp that was successfully published
-                            if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
-                                latest_published_timestamp = index
-                                print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
-                        else:
-                            print(f"⚠️ Failed to publish record for timestamp: {index}")
-                        
-                    print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
-                except Exception as e:
-                    print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
+                print(f"Publishing data for mode {mode_code} from CSV files...")
 
-            # Update the last published timestamp in control.json
-            print(f"🔄 Updating control.json with timestamp: {latest_published_timestamp}")
-            
-            # Update control dictionary in memory
-            if "mqtt" not in control:
-                control["mqtt"] = {}
-            control["mqtt"][last_published_key] = latest_published_timestamp
-            
-            # Save updated control.json
-            try:
-                with open("control.json", "w") as f:
-                    json.dump(control, f, indent=4)
-                print(f"📝 Successfully updated control.json - {last_published_key}: {latest_published_timestamp}")
+                mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=device_client_id)
+                mqtt_client.username_pw_set(device_token, None)
+                mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
+                mqtt_client.loop_start()
+
+                # Get last published timestamp for this mode
+                last_published_key = f"last_published_{mode_code}"
+                last_published = control.get("mqtt", {}).get(last_published_key, None)
                 
-                # Verify the update by reading the file back
-                with open("control.json", "r") as f:
-                    updated_control = json.load(f)
-                    if updated_control.get("mqtt", {}).get(last_published_key) == latest_published_timestamp:
-                        print(f"✅ Verified: timestamp saved correctly in control.json")
-                    else:
-                        print(f"⚠️ Warning: timestamp verification failed")
-                        
-            except Exception as e:
-                print(f"❌ Failed to update control.json: {e}")
-                import traceback
-                traceback.print_exc()
+                latest_published_timestamp = None
 
-            mqtt_client.loop_stop()
-            mqtt_client.disconnect()
-            
-    except Exception as e:
-        print(f"Error in MQTT publishing: {e}")
+                for file in output_files:
+                    try:
+                        df = pd.read_csv(file)
+                        df.set_index("Timestamp", inplace=True)
+                        df.index = pd.to_datetime(df.index)
+                        
+                        # Filter data to only include records after the last published timestamp
+                        if last_published:
+                            last_published_dt = pd.to_datetime(last_published)
+                            df = df[df.index > last_published_dt]
+                            print(f"Filtering {file}: found {len(df)} new records after {last_published}")
+                        else:
+                            print(f"No previous publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
+                        
+                        if df.empty:
+                            print(f"No new data to publish from {file}")
+                            continue
+
+                        # Convert index back to string format for publishing
+                        df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
+
+                        # Columns already have _amp or _freq suffixes from the file
+                        print(f"Publishing {len(df)} new records from {file}")
+
+                        published_count = 0
+                        for index, row in df.iterrows():
+                            message = {
+                                "ts": int((pd.to_datetime(index).timestamp()) * 1000),
+                                "values": {
+                                    "timestamp": (
+                                        pd.to_datetime(index)
+                                        + pd.Timedelta(hours=7, minutes=4, seconds=29)
+                                    ).strftime("%Y-%m-%d %H:%M:%S"),
+                                    **{col: float(row[col]) for col in row.index},
+                                },
+                            }
+                            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
+                            result.wait_for_publish()
+                            
+                            if result.is_published():
+                                published_count += 1
+                                # Track the latest timestamp that was successfully published
+                                if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
+                                    latest_published_timestamp = index
+                                    print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
+                            else:
+                                print(f"⚠️ Failed to publish record for timestamp: {index}")
+                            
+                        print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
+                    except Exception as e:
+                        print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
+
+                # Update the last published timestamp in control.json
+                print(f"🔄 Updating control.json with timestamp: {latest_published_timestamp}")
+                
+                # Update control dictionary in memory
+                if "mqtt" not in control:
+                    control["mqtt"] = {}
+                control["mqtt"][last_published_key] = latest_published_timestamp
+                
+                # Save updated control.json
+                try:
+                    with open("control.json", "w") as f:
+                        json.dump(control, f, indent=4)
+                    print(f"📝 Successfully updated control.json - {last_published_key}: {latest_published_timestamp}")
+                    
+                    # Verify the update by reading the file back
+                    with open("control.json", "r") as f:
+                        updated_control = json.load(f)
+                        if updated_control.get("mqtt", {}).get(last_published_key) == latest_published_timestamp:
+                            print(f"✅ Verified: timestamp saved correctly in control.json")
+                        else:
+                            print(f"⚠️ Warning: timestamp verification failed")
+                            
+                except Exception as e:
+                    print(f"❌ Failed to update control.json: {e}")
+                    import traceback
+                    traceback.print_exc()
+
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
+                
+        except Exception as e:
+            print(f"Error in MQTT publishing: {e}")
+    else:
+        print(f"MQTT publishing is disabled")
