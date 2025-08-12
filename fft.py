@@ -853,7 +853,7 @@ if __name__ == "__main__":
                 # Update control dictionary in memory
                 if "mqtt" not in control:
                     control["mqtt"] = {}
-                control["mqtt"][latest_published_key] = latest_published_timestamp
+                control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
                 
                 # Save updated control.json
                 try:
