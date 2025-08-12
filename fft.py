@@ -10,7 +10,7 @@ import paho.mqtt.client as mqtt
 import pandas as pd
 from scipy.interpolate import UnivariateSpline
 
-
+os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 class FFT:
     def __init__(self, in_dir, file_batches=1, n_files=90):
         self.in_dir = in_dir
@@ -29,7 +29,6 @@ class FFT:
                 f.close()
         with open(path, "r") as f:
             latest_merged_files = f.readline().strip()
-            print(latest_merged_files)
 
             # If tracking file is empty, process all files (first run - fetch everything)
             if not latest_merged_files:
@@ -484,19 +483,16 @@ class FFT:
                 print(f"Applying timestamp trend fitting to frequency data from {output_f}")
                 
                 for col in df_freq.columns:
-                    if "SC" in col or "SK" in col or "HL_var_1" in col or "HL_var_2" in col:
-                        values = df_freq[col].dropna()
-                        if len(values) >= 4:
-                            try:
-                                fitted_values = self.fit_trend(values.values)
-                                df_freq_fitted.loc[values.index, col] = fitted_values
-                                print(f"   ✅ Applied timestamp trend fitting to frequency column: {col}")
-                            except Exception as e:
-                                print(f"   ⚠️ Timestamp trend fitting failed for frequency column {col}: {e}")
-                        else:
-                            print(f"   ⚠️ Skipping timestamp trend fitting for {col}: insufficient data points ({len(values)})")
+                    values = df_freq[col].dropna()
+                    if len(values) >= 4:
+                        try:
+                            fitted_values = self.fit_trend(values.values)
+                            df_freq_fitted.loc[values.index, col] = fitted_values
+                            print(f"   ✅ Applied timestamp trend fitting to frequency column: {col}")
+                        except Exception as e:
+                            print(f"   ⚠️ Timestamp trend fitting failed for frequency column {col}: {e}")
                     else:
-                        print(f"   ℹ️ Skipping timestamp trend fitting for {col}: not SC/SK/HL_var column")
+                        print(f"   ⚠️ Skipping timestamp trend fitting for {col}: insufficient data points ({len(values)})")
                 
                 # Save fitted frequency data
                 fitted_output_f = output_f.replace('.csv', '_fitted.csv')
@@ -516,7 +512,6 @@ class FFT:
                 print(f"Applying timestamp trend fitting to amplitude data from {output_a}")
                 
                 for col in df_amp.columns:
-                    if "SC" in col or "SK" in col or "HL_var_1" in col or "HL_var_2" in col:
                         values = df_amp[col].dropna()
                         if len(values) >= 4:
                             try:
@@ -527,8 +522,6 @@ class FFT:
                                 print(f"   ⚠️ Timestamp trend fitting failed for amplitude column {col}: {e}")
                         else:
                             print(f"   ⚠️ Skipping timestamp trend fitting for {col}: insufficient data points ({len(values)})")
-                    else:
-                        print(f"   ℹ️ Skipping timestamp trend fitting for {col}: not SC/SK/HL_var column")
                 
                 # Save fitted amplitude data
                 fitted_output_a = output_a.replace('.csv', '_fitted.csv')
@@ -622,130 +615,34 @@ class FFT:
                     plt.close()
                     print(f"   📊 Timestamp frequency results with amplitude labels saved: {plot_path}")
 
-    def plot_all_modes(self, modes_to_process):
-        """Plot frequency and amplitude results for all selected modes together"""
-        plots_dir = os.path.join(self.in_dir, "plots")
-        os.makedirs(plots_dir, exist_ok=True)
-        
-        # Check if output files exist for all modes
-        available_modes = []
-        for mode_code in modes_to_process:
-            output_a = f"output_a_{mode_code}.csv"
-            output_f = f"output_f_{mode_code}.csv"
-            if os.path.exists(output_a) and os.path.exists(output_f):
-                available_modes.append(mode_code)
-        
-        if not available_modes:
-            print("No output files found for any modes. Cannot create combined plots.")
-            return
-        
-        print(f"Creating combined plots for modes: {available_modes}")
-        
-        # Load data for all available modes
-        mode_data = {}
-        for mode_code in available_modes:
-            try:
-                output_a = f"output_a_{mode_code}.csv"
-                output_f = f"output_f_{mode_code}.csv"
-                
-                df_freq = pd.read_csv(output_f, index_col='Timestamp')
-                df_freq.index = pd.to_datetime(df_freq.index)
-                
-                df_amp = pd.read_csv(output_a, index_col='Timestamp')
-                df_amp.index = pd.to_datetime(df_amp.index)
-                
-                mode_data[mode_code] = {'freq': df_freq, 'amp': df_amp}
-                print(f"   ✅ Loaded data for mode {mode_code}")
-                
-            except Exception as e:
-                print(f"   ❌ Failed to load data for mode {mode_code}: {e}")
-                continue
-        
-        if not mode_data:
-            print("No valid data loaded for any modes.")
-            return
-        
-        # Get all unique columns across all modes
-        all_columns = set()
-        for mode_code, data in mode_data.items():
-            all_columns.update(data['freq'].columns)
-        
-        # Create combined plots for each column
-        for column in sorted(all_columns):
-            plt.figure(figsize=(15, 10))
-            
-            # Plot frequency results over time for all modes
-            plt.subplot(2, 1, 1)
-            colors = ['blue', 'green', 'red', 'purple', 'orange', 'brown']
-            
-            for i, (mode_code, data) in enumerate(mode_data.items()):
-                if column in data['freq'].columns:
-                    color = colors[i % len(colors)]
-                    plt.plot(data['freq'].index, data['freq'][column], 
-                           'o-', color=color, linewidth=2, markersize=4, alpha=0.7, 
-                           label=f'Mode {mode_code}')
-            
-            plt.title(f"Frequency Results Comparison: {column}")
-            plt.xlabel("Timestamp")
-            plt.ylabel("Frequency (Hz)")
-            plt.grid(True, alpha=0.3)
-            plt.legend()
-            plt.xticks(rotation=45)
-            
-            # Plot amplitude results over time for all modes
-            plt.subplot(2, 1, 2)
-            
-            for i, (mode_code, data) in enumerate(mode_data.items()):
-                if column in data['amp'].columns:
-                    color = colors[i % len(colors)]
-                    plt.plot(data['amp'].index, data['amp'][column], 
-                           'o-', color=color, linewidth=2, markersize=4, alpha=0.7, 
-                           label=f'Mode {mode_code}')
-            
-            plt.title(f"Amplitude Results Comparison: {column}")
-            plt.xlabel("Timestamp")
-            plt.ylabel("Amplitude")
-            plt.grid(True, alpha=0.3)
-            plt.legend()
-            plt.xticks(rotation=45)
-            
-            plt.tight_layout()
-            
-            # Save combined plot
-            plot_path = os.path.join(plots_dir, f"all_modes_comparison_{column}.png")
-            plt.savefig(plot_path, dpi=300, bbox_inches="tight")
-            plt.close()
-            
-            print(f"   📊 Combined modes plot saved: {plot_path}")
-
 
 if __name__ == "__main__":
-    in_dir = os.path.split(os.path.abspath(__file__))[0]
+    in_dir = os.environ["ACC_PROJECT_DIR"]
 
     # Read control settings
     with open("control.json", "r") as f:
         control = json.load(f)
 
     control["in_dir"] = in_dir
-    control["ftp"]["host"] = os.getenv("ACC_IP")
+    control["ftp"]["host"] = os.environ.get("ACC_IP")
     control["ftp"]["port"] = "21"
-    control["ftp"]["user"] = os.getenv("ACC_USERNAME")
-    control["ftp"]["password"] = os.getenv("ACC_PASSWORD")
-    control["ftp"]["directory"] = os.getenv("ACC_FOLDER")
+    control["ftp"]["user"] = os.environ.get("ACC_USERNAME")
+    control["ftp"]["password"] = os.environ.get("ACC_PASSWORD")
+    control["ftp"]["directory"] = os.environ.get("ACC_FOLDER")
 
     with open("control.json", "w") as f:
         json.dump(control, f, indent=4)
+
+    with open("control.json", "r") as f:
+        control = json.load(f)
 
     credentials = [
         control["ftp"]["host"],
         control["ftp"]["port"],
         control["ftp"]["user"],
         control["ftp"]["password"],
-        control["ftp"]["directory"],
+        control["ftp"]["directory"]
     ]
-
-    with open("control.json", "r") as f:
-        control = json.load(f)
 
     # Prepare modes to process from control.json, accepting ints or strings
     modes_to_process_raw = control.get("mode_to_process", [])
@@ -756,7 +653,7 @@ if __name__ == "__main__":
         except Exception:
             modes_to_process.append(str(m))
 
-    fft = FFT(in_dir, control["n_batches"], control["n_files"])
+    fft = FFT(control["in_dir"], control["n_batches"], control["n_files"])
     
     # Process batches based on n_batches setting
     n_batches = control["n_batches"]
@@ -805,27 +702,6 @@ if __name__ == "__main__":
             if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
                 print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
                 df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
-                
-                # Create timestamp plots showing before/after cleaning
-                # Load raw data from output files for plotting
-                df_freq_raw = pd.DataFrame()
-                df_amp_raw = pd.DataFrame()
-                
-                if os.path.exists(output_f):
-                    try:
-                        df_freq_raw = pd.read_csv(output_f, index_col='Timestamp')
-                        df_freq_raw.index = pd.to_datetime(df_freq_raw.index)
-                        # Columns already have _freq suffix from the file
-                    except Exception as e:
-                        print(f"Error loading frequency data for plotting: {e}")
-                        
-                if os.path.exists(output_a):
-                    try:
-                        df_amp_raw = pd.read_csv(output_a, index_col='Timestamp')
-                        df_amp_raw.index = pd.to_datetime(df_amp_raw.index)
-                        # Columns already have _amp suffix from the file
-                    except Exception as e:
-                        print(f"Error loading amplitude data for plotting: {e}")
         
         # Increment batch counter
         batch_count += 1
@@ -846,7 +722,7 @@ if __name__ == "__main__":
         # Publish to MQTT using mode-specific output files
         try:
             for mode_code in modes_to_process:
-                output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
+                output_files = [f"output_a_{mode_code}_fitted.csv", f"output_f_{mode_code}_fitted.csv"]
 
                 # Determine client_id and token per mode
                 access_token_cfg = control["mqtt"].get("access_token")
@@ -911,7 +787,7 @@ if __name__ == "__main__":
                                 "values": {
                                     "timestamp": (
                                         pd.to_datetime(index)
-                                        + pd.Timedelta(hours=7, minutes=4, seconds=29)
+                                        + pd.Timedelta(hours=7, minutes=0, seconds=0)
                                     ).strftime("%Y-%m-%d %H:%M:%S"),
                                     **{col: float(row[col]) for col in row.index},
                                 },
