@@ -23,29 +23,41 @@ class FFT:
 
     def file_check(self):
         path = self.in_dir + "tracking.txt"
+        print(f"📋 Checking tracking file: {path}")
+        
         if not os.path.exists(path):
+            print("   📝 Creating new tracking file (first run)")
             with open(path, "w") as f:
                 f.write("")
                 f.close()
+        
         with open(path, "r") as f:
             latest_merged_files = f.readline().strip()
 
             # If tracking file is empty, process all files (first run - fetch everything)
             if not latest_merged_files:
+                print(f"   🔄 Tracking file is empty - processing all {len(self.files)} files (first run)")
                 self.filter_filenames = [self.in_dir + "data/" + f for f in self.files]
             else:
+                print(f"   📅 Last processed file: {latest_merged_files}")
                 # Get files newer than the last tracked file using proper timestamp comparison
                 newer_files = []
                 for f in self.files:
                     if self.is_file_newer(f, latest_merged_files):
                         newer_files.append(self.in_dir + "data/" + f)
 
+                print(f"   🔍 Found {len(newer_files)} newer files than {latest_merged_files}")
+                
                 # If file_batches is None, fetch all newer files (infinite batch)
                 if self.file_batches is None:
                     self.filter_filenames = newer_files
+                    print(f"   ♾️ Infinite mode: will process all {len(newer_files)} newer files")
                 else:
                     # Fetch exactly n_files for processing
                     self.filter_filenames = newer_files[: self.n_files]
+                    print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files (limit: {self.n_files})")
+        
+        print(f"   ✅ Selected {len(self.filter_filenames)} files for processing")
 
     def is_file_newer(self, filename1, filename2):
         """Compare two filenames based on their embedded timestamps"""
@@ -73,29 +85,42 @@ class FFT:
     def ftp_fetch(self, credentials: list):
         host, port, user, passwd, directory = credentials
 
+        print(f"🌐 Connecting to FTP server: {host}:{port}")
         # Connect to FTP
         ftp = FTP()
         ftp.connect(host, int(port))
         ftp.login(user=user, passwd=passwd)
         ftp.cwd(directory)
+        print(f"   ✅ Connected and logged in to {directory}")
 
         # Get file list and check which files to download
+        print("📂 Getting file list from FTP server...")
         self.files = ftp.nlst()
+        print(f"   📋 Found {len(self.files)} files on FTP server")
+        
+        # Check tracking file to determine which files to download
         self.file_check()  # This must set self.filter_filenames
 
         # Download filtered files
-        for filename in self.filter_filenames:
-            with open(filename, "wb") as f:
-                ftp.retrbinary(f"RETR {os.path.split(filename)[-1]}", f.write)
-
-        # Only update tracking file if there are files to process
         if self.filter_filenames:
+            print(f"⬇️ Downloading {len(self.filter_filenames)} files...")
+            for i, filename in enumerate(self.filter_filenames, 1):
+                remote_filename = os.path.split(filename)[-1]
+                print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
+                with open(filename, "wb") as f:
+                    ftp.retrbinary(f"RETR {remote_filename}", f.write)
+            
+            # Update tracking file with the last processed file
+            last_file = os.path.split(self.filter_filenames[-1])[-1]
+            print(f"📝 Updating tracking file with: {last_file}")
             with open(self.in_dir + "/tracking.txt", "w") as f:
-                f.write(f"{os.path.split(self.filter_filenames[-1])[-1]}\n")
+                f.write(f"{last_file}\n")
                 f.close()
+        else:
+            print("⏭️ No new files to download")
 
         ftp.quit()
-        print(f"Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
+        print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
 
     def merge_files(self, preserve_existing=True):
         segment_dir = self.in_dir + "segment"
@@ -176,6 +201,8 @@ class FFT:
             # Clean up downloaded files
             for file in self.filter_filenames:
                 os.unlink(file)
+
+            return start_time, end_time
 
     def fit_trend(self, y, smoothing_factor=None, outlier_sigma=1.5, return_cleaned=True, max_threshold=None):
         y = np.asarray(y)
@@ -412,10 +439,10 @@ class FFT:
         df.index.name = "Timestamp"
 
         # Clean up index names (remove '.csv' and replace '_' with '/' and '-' with ':')
-        df.index = pd.to_datetime(
+        df.index = (pd.to_datetime(
             df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
             format="%Y-%m-%d %H-%M-%S",
-        ).strftime("%Y-%m-%d %H:%M:%S")
+        ) + timedelta(hours=7, minutes=0, seconds=0)).strftime("%Y-%m-%d %H:%M:%S")
 
         # Separate frequencies and amplitudes
         freq_columns = [col for col in df.columns if col.endswith("_freq")]
@@ -487,7 +514,11 @@ class FFT:
                     if len(values) >= 4:
                         try:
                             fitted_values = self.fit_trend(values.values)
-                            df_freq_fitted.loc[values.index, col] = fitted_values
+                            # Ensure fitted_values is a 1D array and assign element by element
+                            fitted_values = np.array(fitted_values).flatten()
+                            for i, idx in enumerate(values.index):
+                                if i < len(fitted_values):
+                                    df_freq_fitted.loc[idx, col] = fitted_values[i]
                             print(f"   ✅ Applied timestamp trend fitting to frequency column: {col}")
                         except Exception as e:
                             print(f"   ⚠️ Timestamp trend fitting failed for frequency column {col}: {e}")
@@ -516,7 +547,11 @@ class FFT:
                         if len(values) >= 4:
                             try:
                                 fitted_values = self.fit_trend(values.values)
-                                df_amp_fitted.loc[values.index, col] = fitted_values
+                                # Ensure fitted_values is a 1D array and assign element by element
+                                fitted_values = np.array(fitted_values).flatten()
+                                for i, idx in enumerate(values.index):
+                                    if i < len(fitted_values):
+                                        df_amp_fitted.loc[idx, col] = fitted_values[i]
                                 print(f"   ✅ Applied timestamp trend fitting to amplitude column: {col}")
                             except Exception as e:
                                 print(f"   ⚠️ Timestamp trend fitting failed for amplitude column {col}: {e}")
@@ -672,7 +707,7 @@ if __name__ == "__main__":
             break
             
         # Merge files for this batch
-        fft.merge_files(preserve_existing=True)
+        start_time, end_time = fft.merge_files(preserve_existing=True)
         
         # Compute FFT per selected mode using SC-specific band limits
         for mode_code in modes_to_process:
@@ -722,7 +757,7 @@ if __name__ == "__main__":
         # Publish to MQTT using mode-specific output files
         try:
             for mode_code in modes_to_process:
-                output_files = [f"output_a_{mode_code}_fitted.csv", f"output_f_{mode_code}_fitted.csv"]
+                output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
 
                 # Determine client_id and token per mode
                 access_token_cfg = control["mqtt"].get("access_token")
@@ -750,9 +785,9 @@ if __name__ == "__main__":
                 mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
                 mqtt_client.loop_start()
 
-                # Get last published timestamp for this mode
-                last_published_key = f"last_published_{mode_code}"
-                last_published = control.get("mqtt", {}).get(last_published_key, None)
+                # Get latest published timestamp for this mode
+                latest_published_key = f"latest_published_{mode_code}"
+                latest_published = control.get("mqtt", {}).get(latest_published_key, None)
                 
                 latest_published_timestamp = None
 
@@ -762,13 +797,13 @@ if __name__ == "__main__":
                         df.set_index("Timestamp", inplace=True)
                         df.index = pd.to_datetime(df.index)
                         
-                        # Filter data to only include records after the last published timestamp
-                        if last_published:
-                            last_published_dt = pd.to_datetime(last_published)
-                            df = df[df.index > last_published_dt]
-                            print(f"Filtering {file}: found {len(df)} new records after {last_published}")
+                        # Filter data to only include records after the latest published timestamp
+                        if latest_published:
+                            latest_published_dt = pd.to_datetime(latest_published)
+                            df = df[df.index > latest_published_dt]
+                            print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
                         else:
-                            print(f"No previous publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
+                            print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
                         
                         if df.empty:
                             print(f"No new data to publish from {file}")
@@ -783,12 +818,9 @@ if __name__ == "__main__":
                         published_count = 0
                         for index, row in df.iterrows():
                             message = {
-                                "ts": int((pd.to_datetime(index).timestamp()) * 1000),
+                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
                                 "values": {
-                                    "timestamp": (
-                                        pd.to_datetime(index)
-                                        + pd.Timedelta(hours=7, minutes=0, seconds=0)
-                                    ).strftime("%Y-%m-%d %H:%M:%S"),
+                                    "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
                                     **{col: float(row[col]) for col in row.index},
                                 },
                             }
@@ -808,24 +840,24 @@ if __name__ == "__main__":
                     except Exception as e:
                         print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
 
-                # Update the last published timestamp in control.json
-                print(f"🔄 Updating control.json with timestamp: {latest_published_timestamp}")
+                # Update the latest published timestamp in control.json
+                print(f"🔄 Updating control.json with latest timestamp: {latest_published_timestamp}")
                 
                 # Update control dictionary in memory
                 if "mqtt" not in control:
                     control["mqtt"] = {}
-                control["mqtt"][last_published_key] = latest_published_timestamp
+                control["mqtt"][latest_published_key] = latest_published_timestamp
                 
                 # Save updated control.json
                 try:
                     with open("control.json", "w") as f:
                         json.dump(control, f, indent=4)
-                    print(f"📝 Successfully updated control.json - {last_published_key}: {latest_published_timestamp}")
+                    print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp}")
                     
                     # Verify the update by reading the file back
                     with open("control.json", "r") as f:
                         updated_control = json.load(f)
-                        if updated_control.get("mqtt", {}).get(last_published_key) == latest_published_timestamp:
+                        if updated_control.get("mqtt", {}).get(latest_published_key) == latest_published_timestamp:
                             print(f"✅ Verified: timestamp saved correctly in control.json")
                         else:
                             print(f"⚠️ Warning: timestamp verification failed")

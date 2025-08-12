@@ -16,7 +16,9 @@
         "access_token": {
             "acc_fft_01": "",
             "acc_fft_11": ""
-        }
+        },
+        "latest_published_01": "",
+        "latest_published_11": ""
     },
     "mode": {
         "01": {
@@ -31,5 +33,6 @@
     "mode_to_process": [1, 11],
     "n_files": 90,
     "n_batches": 1,
-    "reprocess_all": true
+    "reprocess_all": true,
+    "save_plots": false
 }
