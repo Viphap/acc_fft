@@ -1,4 +1,5 @@
 {
+    "in_dir": "",
     "ftp": {
         "host": "",
         "port": null,
@@ -7,6 +8,7 @@
         "directory": ""
     },
     "mqtt": {
+        "enabled": false,
         "broker": "",
         "port": null,
         "client_id": "",

@@ -1,6 +1,7 @@
 import json
 import os
-from datetime import timedelta
+import re
+from datetime import datetime, timedelta
 from ftplib import FTP
 
 import matplotlib.pyplot as plt
@@ -28,17 +29,17 @@ class FFT:
                 f.close()
         with open(path, "r") as f:
             latest_merged_files = f.readline().strip()
+            print(latest_merged_files)
 
             # If tracking file is empty, process all files (first run - fetch everything)
             if not latest_merged_files:
                 self.filter_filenames = [self.in_dir + "data/" + f for f in self.files]
             else:
-                # Get files newer than the last tracked file
-                newer_files = [
-                    self.in_dir + "data/" + f
-                    for f in self.files
-                    if f > latest_merged_files
-                ]
+                # Get files newer than the last tracked file using proper timestamp comparison
+                newer_files = []
+                for f in self.files:
+                    if self.is_file_newer(f, latest_merged_files):
+                        newer_files.append(self.in_dir + "data/" + f)
 
                 # If file_batches is None, fetch all newer files (infinite batch)
                 if self.file_batches is None:
@@ -46,6 +47,29 @@ class FFT:
                 else:
                     # Fetch exactly n_files for processing
                     self.filter_filenames = newer_files[: self.n_files]
+
+    def is_file_newer(self, filename1, filename2):
+        """Compare two filenames based on their embedded timestamps"""
+        try:
+            # Extract timestamp from filename (assuming format: Logger1__0_YYYY-MM-DD_HH-MM-SS_XXXXXX.csv)
+            pattern = r'(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})'
+            
+            match1 = re.search(pattern, filename1)
+            match2 = re.search(pattern, filename2)
+            
+            if match1 and match2:
+                # Parse timestamps
+                time1 = datetime.strptime(match1.group(1), '%Y-%m-%d_%H-%M-%S')
+                time2 = datetime.strptime(match2.group(1), '%Y-%m-%d_%H-%M-%S')
+                return time1 > time2
+            else:
+                # Fallback to string comparison if timestamp extraction fails
+                print(f"Warning: Could not extract timestamp from {filename1} or {filename2}, using string comparison")
+                return filename1 > filename2
+                
+        except Exception as e:
+            print(f"Error comparing timestamps: {e}, using string comparison")
+            return filename1 > filename2
 
     def ftp_fetch(self, credentials: list):
         host, port, user, passwd, directory = credentials
@@ -696,16 +720,30 @@ class FFT:
 
 
 if __name__ == "__main__":
-    credentials = [
-        "171.244.60.189",
-        "21",
-        "FTP_DongViet",
-        "HpHWP_p]^xvn2@]",
-        "ACC_RM2/data/",
-    ]
-    in_dir = "D:/projects/acc/"
+    in_dir = os.path.split(os.path.abspath(__file__))[0]
 
     # Read control settings
+    with open("control.json", "r") as f:
+        control = json.load(f)
+
+    control["in_dir"] = in_dir
+    control["ftp"]["host"] = os.getenv("ACC_IP")
+    control["ftp"]["port"] = "21"
+    control["ftp"]["user"] = os.getenv("ACC_USERNAME")
+    control["ftp"]["password"] = os.getenv("ACC_PASSWORD")
+    control["ftp"]["directory"] = os.getenv("ACC_FOLDER")
+
+    with open("control.json", "w") as f:
+        json.dump(control, f, indent=4)
+
+    credentials = [
+        control["ftp"]["host"],
+        control["ftp"]["port"],
+        control["ftp"]["user"],
+        control["ftp"]["password"],
+        control["ftp"]["directory"],
+    ]
+
     with open("control.json", "r") as f:
         control = json.load(f)
 
