@@ -209,6 +209,33 @@ class FFT:
 
             return start_time, end_time
 
+    def round_to_15min(self, timestamp):
+        """
+        Round timestamp to nearest 15-minute interval (4 timestamps per hour: 00, 15, 30, 45)
+        
+        Args:
+            timestamp: pandas Timestamp or datetime object
+            
+        Returns:
+            pandas Timestamp: Rounded timestamp
+        """
+        dt = pd.to_datetime(timestamp)
+        # Round to nearest 15-minute interval
+        minutes = dt.minute
+        if minutes < 7.5:
+            rounded_minutes = 0
+        elif minutes < 22.5:
+            rounded_minutes = 15
+        elif minutes < 37.5:
+            rounded_minutes = 30
+        elif minutes < 52.5:
+            rounded_minutes = 45
+        else:
+            rounded_minutes = 0
+            dt = dt + pd.Timedelta(hours=1)
+        
+        return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
+
     def fit_trend(self, y, smoothing_factor=None, outlier_sigma=1.5, return_cleaned=True, max_threshold=None):
         y = np.asarray(y)
         x = np.arange(len(y))
@@ -447,7 +474,13 @@ class FFT:
         df.index = (pd.to_datetime(
             df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
             format="%Y-%m-%d %H-%M-%S",
-        ) + timedelta(hours=7, minutes=0, seconds=0)).strftime("%Y-%m-%d %H:%M:%S")
+        ) + timedelta(hours=7, minutes=0, seconds=0))
+        
+        # Apply timestamp rounding to 15-minute intervals
+        df.index = df.index.map(self.round_to_15min)
+        
+        # Convert to string format for display and saving
+        df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
 
         # Separate frequencies and amplitudes
         freq_columns = [col for col in df.columns if col.endswith("_freq")]
@@ -816,10 +849,11 @@ if __name__ == "__main__":
                             print(f"No new data to publish from {file}")
                             continue
 
-                        # Round timestamps to nearest 15-minute interval (4 timestamps per hour: 00, 15, 30, 45)
+                        # Apply timestamp rounding to 15-minute intervals
                         def round_to_15min(timestamp):
+                            dt = pd.to_datetime(timestamp)
                             # Round to nearest 15-minute interval
-                            minutes = timestamp.minute
+                            minutes = dt.minute
                             if minutes < 7.5:
                                 rounded_minutes = 0
                             elif minutes < 22.5:
@@ -828,10 +862,12 @@ if __name__ == "__main__":
                                 rounded_minutes = 30
                             elif minutes < 52.5:
                                 rounded_minutes = 45
+                            else:
+                                rounded_minutes = 0
+                                dt = dt + pd.Timedelta(hours=1)
                             
-                            return timestamp.replace(minute=rounded_minutes, second=0, microsecond=0)
+                            return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
                         
-                        # Apply timestamp rounding
                         df.index = df.index.map(round_to_15min)
                         
                         # Convert index back to string format for publishing
