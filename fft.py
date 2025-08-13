@@ -915,22 +915,61 @@ if __name__ == "__main__":
                 
                 latest_published_timestamp = None
 
+                # Send delete command for last 6 hours before republishing
+                try:
+                    six_hours_ago = pd.Timestamp.now() - pd.Timedelta(hours=6)
+                    delete_message = {
+                        "ts": int((six_hours_ago.timestamp()) * 1000),
+                        "values": {
+                            "command": "delete_data",
+                            "start_time": six_hours_ago.strftime("%Y-%m-%d %H:%M:%S"),
+                            "end_time": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "mode": mode_code,
+                            "reason": "safety_republishing"
+                        }
+                    }
+                    
+                    delete_topic = control["mqtt"]["topic"].replace("/data", "/command")
+                    result = mqtt_client.publish(delete_topic, json.dumps(delete_message))
+                    result.wait_for_publish()
+                    
+                    if result.is_published():
+                        print(f"🗑️ Sent delete command for last 6 hours data (mode {mode_code})")
+                        print(f"   Delete range: {six_hours_ago.strftime('%Y-%m-%d %H:%M:%S')} to {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                    else:
+                        print(f"⚠️ Failed to send delete command for mode {mode_code}")
+                        
+                except Exception as e:
+                    print(f"⚠️ Error sending delete command for mode {mode_code}: {e}")
+
                 for file in output_files:
                     try:
                         df = pd.read_csv(file)
                         df.set_index("Timestamp", inplace=True)
                         df.index = pd.to_datetime(df.index)
                         
-                        # Filter data to only include records after the latest published timestamp
+                        # Calculate 6 hours ago timestamp for safety republishing
+                        six_hours_ago = pd.Timestamp.now() - pd.Timedelta(hours=6)
+                        
+                        # Filter data to include records from last 6 hours for safety republishing
+                        df_safety = df[df.index >= six_hours_ago]
+                        
+                        # Also filter data to only include records after the latest published timestamp
                         if latest_published:
                             latest_published_dt = pd.to_datetime(latest_published)
-                            df = df[df.index > latest_published_dt]
-                            print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
+                            df_new = df[df.index > latest_published_dt]
+                            print(f"Filtering {file}: found {len(df_new)} new records after {latest_published}")
+                            
+                            # Combine new records with safety republishing (last 6 hours)
+                            df_to_publish = pd.concat([df_new, df_safety]).drop_duplicates()
+                            print(f"Safety republishing: including {len(df_safety)} records from last 6 hours")
+                            print(f"Total records to publish: {len(df_to_publish)} (new: {len(df_new)}, safety: {len(df_safety)})")
                         else:
                             print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
+                            df_to_publish = df
                         
-                        if df.empty:
-                            print(f"No new data to publish from {file}")
+                        if df_to_publish.empty:
+                            print(f"No data to publish from {file}")
                             continue
 
                         # Apply timestamp rounding to 15-minute intervals
@@ -952,16 +991,16 @@ if __name__ == "__main__":
                             
                             return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
                         
-                        df.index = df.index.map(round_to_15min)
+                        df_to_publish.index = df_to_publish.index.map(round_to_15min)
                         
                         # Convert index back to string format for publishing
-                        df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
+                        df_to_publish.index = df_to_publish.index.strftime("%Y-%m-%d %H:%M:%S")
 
                         # Columns already have _amp or _freq suffixes from the file
-                        print(f"Publishing {len(df)} new records from {file} (timestamps rounded to 15-minute intervals)")
+                        print(f"Publishing {len(df_to_publish)} records from {file} (timestamps rounded to 15-minute intervals)")
 
                         published_count = 0
-                        for index, row in df.iterrows():
+                        for index, row in df_to_publish.iterrows():
                             message = {
                                 "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=15, seconds=0)).timestamp()) * 1000),
                                 "values": {
