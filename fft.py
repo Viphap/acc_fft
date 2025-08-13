@@ -90,19 +90,90 @@ class FFT:
         ftp = FTP()
         ftp.connect(host, int(port))
         ftp.login(user=user, passwd=passwd)
+        
+        # Store original directory for later use
+        original_directory = directory
+        
+        # Get files from current directory first
+        print(f"📂 Getting file list from current directory: {directory}")
         ftp.cwd(directory)
-        print(f"   ✅ Connected and logged in to {directory}")
-
-        # Get file list and check which files to download
-        print("📂 Getting file list from FTP server...")
-        self.files = ftp.nlst()
-        print(f"   📋 Found {len(self.files)} files on FTP server")
+        current_files = ftp.nlst()
+        print(f"   📋 Found {len(current_files)} files in current directory")
+        
+        # Set initial files list to current directory files
+        self.files = current_files
         
         # Check tracking file to determine which files to download
         self.file_check()  # This must set self.filter_filenames
+        
+        # Get reference file for parent directory search
+        reference_file = None
+        if self.filter_filenames:
+            # Use the last file in filter_filenames as reference
+            reference_file = os.path.split(self.filter_filenames[-1])[-1]
+            print(f"   📍 Using last file as reference: {reference_file}")
+        else:
+            # If filter_filenames is empty, read from tracking.txt
+            tracking_path = self.in_dir + "tracking.txt"
+            if os.path.exists(tracking_path):
+                with open(tracking_path, "r") as f:
+                    reference_file = f.readline().strip()
+                    if reference_file:
+                        print(f"   📍 Using tracking file as reference: {reference_file}")
+        
+        # Now check if we need more files to complete n_files
+        files_needed = self.n_files - len(self.filter_filenames)
+        
+        # If we need more files, try parent directory
+        if files_needed > 0 and reference_file:
+            try:
+                parent_dir = '/' + directory.split("/")[0] + '/'
+                print(f"📂 Checking parent directory: {parent_dir} for additional {files_needed} files")
+                
+                # Temporarily change to parent directory
+                ftp.cwd(parent_dir)
+                all_parent_files = ftp.nlst()
+                
+                # Filter files that are in the parent directory but not in current directory
+                # and match the same file pattern as current files
+                if current_files:
+                    # Get file pattern from current files (assuming they have similar naming)
+                    sample_file = current_files[0]
+                    # Extract pattern (e.g., "Logger1__0_" from "Logger1__0_2024-01-01_12-00-00_000001.csv")
+                    pattern_parts = sample_file.split("_")
+                    if len(pattern_parts) >= 3:
+                        pattern = "_".join(pattern_parts[:3]) + "_"  # e.g., "Logger1__0_"
+                        
+                        # Find files in parent directory that match the pattern but are not in current directory
+                        # and are newer than the reference file
+                        parent_files = []
+                        for file in all_parent_files:
+                            if (file.startswith(pattern) and 
+                                file not in current_files and 
+                                self.is_file_newer(file, reference_file)):
+                                parent_files.append(file)
+                                if len(parent_files) >= files_needed:
+                                    break
+                        
+                        print(f"   📋 Found {len(parent_files)} additional files in parent directory")
+                        
+                        # Add parent files to the total files list
+                        self.filter_filenames.extend([self.in_dir + "data/" + f for f in parent_files])
+                        print(f"   📋 Total files available: {len(self.filter_filenames)} (current: {len(current_files)}, parent: {len(parent_files)})")
+                        
+                        # Re-run file_check with the expanded file list
+                        # self.file_check()
+                
+            except Exception as e:
+                print(f"   ⚠️ Error accessing parent directory: {e}")
+                # Return to original directory if there was an error
+                try:
+                    ftp.cwd(original_directory)
+                except:
+                    pass
 
-        if len(self.filter_filenames) != 90:
-            print(f"   ⚠️ Found {len(self.filter_filenames)} newer files, but expected 90")
+        if len(self.filter_filenames) != self.n_files:
+            print(f"   ⚠️ Found {len(self.filter_filenames)} newer files, but expected {self.n_files}")
             return False
 
         # Download filtered files
@@ -111,6 +182,16 @@ class FFT:
             for i, filename in enumerate(self.filter_filenames, 1):
                 remote_filename = os.path.split(filename)[-1]
                 print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
+                
+                # Determine which directory the file is in
+                if remote_filename in current_files:
+                    # File is in current directory
+                    ftp.cwd('/' + original_directory)
+                else:
+                    # File is in parent directory
+                    parent_dir = '/' + original_directory.split("/")[0] + '/'
+                    ftp.cwd(parent_dir)
+                
                 with open(filename, "wb") as f:
                     ftp.retrbinary(f"RETR {remote_filename}", f.write)
             
