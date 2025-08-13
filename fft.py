@@ -471,7 +471,7 @@ class FFT:
         df.index = (pd.to_datetime(
             df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
             format="%Y-%m-%d %H-%M-%S",
-        ) + timedelta(hours=7, minutes=0, seconds=0))
+        ) + timedelta(hours=7, minutes=15, seconds=0))
         
         # Apply timestamp rounding to 15-minute intervals
         df.index = df.index.map(self.round_to_15min)
@@ -859,9 +859,6 @@ if __name__ == "__main__":
                                 rounded_minutes = 30
                             elif minutes < 52.5:
                                 rounded_minutes = 45
-                            else:
-                                rounded_minutes = 0
-                                dt = dt + pd.Timedelta(hours=1)
                             
                             return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
                         
@@ -876,7 +873,7 @@ if __name__ == "__main__":
                         published_count = 0
                         for index, row in df.iterrows():
                             message = {
-                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
+                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=15, seconds=0)).timestamp()) * 1000),
                                 "values": {
                                     "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
                                     **{col: float(row[col]) for col in row.index},
