@@ -230,9 +230,6 @@ class FFT:
             rounded_minutes = 30
         elif minutes < 52.5:
             rounded_minutes = 45
-        else:
-            rounded_minutes = 0
-            dt = dt + pd.Timedelta(hours=1)
         
         return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
 
