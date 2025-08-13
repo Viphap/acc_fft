@@ -172,12 +172,8 @@ class FFT:
                 except:
                     pass
 
-        if len(self.filter_filenames) != self.n_files:
-            print(f"   ⚠️ Found {len(self.filter_filenames)} newer files, but expected {self.n_files}")
-            return False
-
-        # Download filtered files
-        if self.filter_filenames:
+        # Download filtered files only if we have exactly n_files
+        if len(self.filter_filenames) == self.n_files:
             print(f"⬇️ Downloading {len(self.filter_filenames)} files...")
             for i, filename in enumerate(self.filter_filenames, 1):
                 remote_filename = os.path.split(filename)[-1]
@@ -195,14 +191,21 @@ class FFT:
                 with open(filename, "wb") as f:
                     ftp.retrbinary(f"RETR {remote_filename}", f.write)
             
-            # Update tracking file with the last processed file
+            # Update tracking file with the last processed file (only when we have exactly n_files)
             last_file = os.path.split(self.filter_filenames[-1])[-1]
             print(f"📝 Updating tracking file with: {last_file}")
             with open(self.in_dir + "/tracking.txt", "w") as f:
                 f.write(f"{last_file}\n")
                 f.close()
+            
+            ftp.quit()
+            print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
+            return True
         else:
-            print("⏭️ No new files to download")
+            print(f"⏭️ Not enough files to download. Found {len(self.filter_filenames)} files, need {self.n_files}")
+            print(f"   📝 Tracking file remains unchanged (not enough files to process)")
+            ftp.quit()
+            return False
 
         ftp.quit()
         print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
