@@ -230,6 +230,9 @@ class FFT:
             rounded_minutes = 30
         elif minutes < 52.5:
             rounded_minutes = 45
+        else:
+            rounded_minutes = 0
+            dt = dt + pd.Timedelta(hours=1)
         
         return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
 
@@ -859,6 +862,9 @@ if __name__ == "__main__":
                                 rounded_minutes = 30
                             elif minutes < 52.5:
                                 rounded_minutes = 45
+                            else:
+                                rounded_minutes = 0
+                                dt = dt + pd.Timedelta(hours=1)
                             
                             return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
                         
@@ -907,7 +913,7 @@ if __name__ == "__main__":
                 try:
                     with open("control.json", "w") as f:
                         json.dump(control, f, indent=4)
-                    print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp}")
+                    print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp if latest_published_timestamp != None else latest_published}")
                     
                     # Verify the update by reading the file back
                     with open("control.json", "r") as f:
