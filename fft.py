@@ -816,11 +816,29 @@ if __name__ == "__main__":
                             print(f"No new data to publish from {file}")
                             continue
 
+                        # Round timestamps to nearest 15-minute interval (4 timestamps per hour: 00, 15, 30, 45)
+                        def round_to_15min(timestamp):
+                            # Round to nearest 15-minute interval
+                            minutes = timestamp.minute
+                            if minutes < 7.5:
+                                rounded_minutes = 0
+                            elif minutes < 22.5:
+                                rounded_minutes = 15
+                            elif minutes < 37.5:
+                                rounded_minutes = 30
+                            elif minutes < 52.5:
+                                rounded_minutes = 45
+                            
+                            return timestamp.replace(minute=rounded_minutes, second=0, microsecond=0)
+                        
+                        # Apply timestamp rounding
+                        df.index = df.index.map(round_to_15min)
+                        
                         # Convert index back to string format for publishing
                         df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
 
                         # Columns already have _amp or _freq suffixes from the file
-                        print(f"Publishing {len(df)} new records from {file}")
+                        print(f"Publishing {len(df)} new records from {file} (timestamps rounded to 15-minute intervals)")
 
                         published_count = 0
                         for index, row in df.iterrows():
