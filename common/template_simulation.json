@@ -1,0 +1,51 @@
+{
+    "output_dir": "simulated_data",
+    "filename": {
+        "prefix": "daq_data",
+        "datetime_format": "%Y%m%d_%H%M%S",
+        "extension": ".csv"
+    },
+    "columns": {
+        "prefix": "",
+        "names": [
+            "Current_(mA)_ai0",
+            "Current_(mA)_ai1",
+            "Current_(mA)_ai2",
+            "Current_(mA)_ai3"
+        ]
+    },
+    "simulation": {
+        "start_time": "2025-01-01 00:00:00",
+        "duration_seconds": 900,
+        "file_interval_seconds": 600,
+        "sample_rate": 100,
+        "noise_level": 0.1,
+        "signal_amplitude": 1.0
+    },
+    "signals": {
+        "Current_(mA)_ai0": {
+            "base_value": 10.0,
+            "frequency": 0.8,
+            "amplitude": 2.0,
+            "noise_std": 0.5
+        },
+        "Current_(mA)_ai1": {
+            "base_value": 12.0,
+            "frequency": 1.0,
+            "amplitude": 1.5,
+            "noise_std": 0.3
+        },
+        "Current_(mA)_ai2": {
+            "base_value": 8.0,
+            "frequency": 0.6,
+            "amplitude": 2.5,
+            "noise_std": 0.4
+        },
+        "Current_(mA)_ai3": {
+            "base_value": 15.0,
+            "frequency": 1.2,
+            "amplitude": 1.8,
+            "noise_std": 0.6
+        }
+    }
+}

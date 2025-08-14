@@ -7,3 +7,6 @@ segment/
 data/
 output_a_*.csv
 output_f_*.csv
+fetch.json
+raw/
+test/

@@ -2,7 +2,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
-from ftplib import FTP
+import glob
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,204 +11,498 @@ import pandas as pd
 from scipy.interpolate import UnivariateSpline
 
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
+
 class FFT:
-    def __init__(self, in_dir, file_batches=1, n_files=90):
-        self.in_dir = in_dir
-        self.file_batches = (
-            file_batches  # Number of batches of 30 files to fetch (None for infinite)
-        )
+    def __init__(self, data_dir, n_files=90, n_batches=1):
+        """
+        Initialize FFT system for acquisition data.
+        
+        Args:
+            data_dir (str): Root directory containing year/month/day/hour folder structure
+            n_files (int): Number of files to merge into each segment (default: 90)
+            n_batches (int): Number of segment batches to process per run (default: 1)
+        
+        Tracking System:
+        - segment_tracking.txt: Tracks processed segment files
+        - raw_csv_tracking.txt: Tracks the latest raw CSV file (10s data) processed
+        - This allows the system to efficiently process only new data
+        """
+        self.data_dir = data_dir
         self.n_files = n_files
-        os.makedirs(in_dir + "data", exist_ok=True)
-        self.filter_filenames = []
-
-    def file_check(self):
-        path = self.in_dir + "tracking.txt"
-        print(f"📋 Checking tracking file: {path}")
+        self.n_batches = n_batches
         
-        if not os.path.exists(path):
-            print("   📝 Creating new tracking file (first run)")
-            with open(path, "w") as f:
-                f.write("")
-                f.close()
+        self.output_dir = os.path.dirname(data_dir)
+        os.makedirs(self.output_dir, exist_ok=True)
         
-        with open(path, "r") as f:
-            latest_merged_files = f.readline().strip()
-
-            # If tracking file is empty, process all files (first run - fetch everything)
-            if not latest_merged_files:
-                print(f"   🔄 Tracking file is empty - processing all {len(self.files)} files (first run)")
-                self.filter_filenames = [self.in_dir + "data/" + f for f in self.files]
-            else:
-                print(f"   📅 Last processed file: {latest_merged_files}")
-                # Get files newer than the last tracked file using proper timestamp comparison
-                newer_files = []
-                for f in self.files:
-                    if self.is_file_newer(f, latest_merged_files):
-                        newer_files.append(self.in_dir + "data/" + f)
-
-                print(f"   🔍 Found {len(newer_files)} newer files than {latest_merged_files}")
-                
-                # If file_batches is None, fetch all newer files (infinite batch)
-                if self.file_batches is None:
-                    self.filter_filenames = newer_files
-                    print(f"   ♾️ Infinite mode: will process all {len(newer_files)} newer files")
-                else:
-                    # Fetch exactly n_files for processing
-                    self.filter_filenames = newer_files[: self.n_files]
-                    print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files (limit: {self.n_files})")
+        self.segment_dir = os.path.join(self.output_dir, "segment")
+        os.makedirs(self.segment_dir, exist_ok=True)
         
-        print(f"   ✅ Selected {len(self.filter_filenames)} files for processing")
-
-    def is_file_newer(self, filename1, filename2):
-        """Compare two filenames based on their embedded timestamps"""
+        self.tracking_file = os.path.join(self.output_dir, "tracking.txt")
+        self.processed_segments = self._load_tracking()
+        
+        self.latest_raw_csv_processed = self._load_raw_tracking()
+    
+    def _round_timestamp_to_15min(self, timestamp):
+        """
+        Round a timestamp to the nearest 15-minute interval.
+        
+        Args:
+            timestamp (datetime): The timestamp to round
+            
+        Returns:
+            datetime: Timestamp rounded to 15-minute interval
+        """
+        # Get the minute component
+        minute = timestamp.minute
+        
+        # Calculate which 15-minute interval this falls into
+        interval = minute // 15
+        
+        # Calculate the rounded minute (0, 15, 30, or 45)
+        rounded_minute = interval * 15
+        
+        # Create new timestamp with rounded minute, zero seconds and microseconds
+        rounded_timestamp = timestamp.replace(
+            minute=rounded_minute,
+            second=0,
+            microsecond=0
+        )
+        
+        return rounded_timestamp
+        
+    def _load_tracking(self):
+        """Load tracking information for processed segments."""
         try:
-            # Extract timestamp from filename (assuming format: Logger1__0_YYYY-MM-DD_HH-MM-SS_XXXXXX.csv)
-            pattern = r'(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})'
-            
-            match1 = re.search(pattern, filename1)
-            match2 = re.search(pattern, filename2)
-            
-            if match1 and match2:
-                # Parse timestamps
-                time1 = datetime.strptime(match1.group(1), '%Y-%m-%d_%H-%M-%S')
-                time2 = datetime.strptime(match2.group(1), '%Y-%m-%d_%H-%M-%S')
-                return time1 > time2
+            if os.path.exists(self.tracking_file):
+                with open(self.tracking_file, 'r') as f:
+                    segments = [line.strip() for line in f.readlines() if line.strip()]
+                print(f"📋 Loaded {len(segments)} processed segments from tracking file")
+                return segments
             else:
-                # Fallback to string comparison if timestamp extraction fails
-                print(f"Warning: Could not extract timestamp from {filename1} or {filename2}, using string comparison")
-                return filename1 > filename2
-                
+                print("📋 No tracking file found. Starting fresh.")
+                return []
         except Exception as e:
-            print(f"Error comparing timestamps: {e}, using string comparison")
-            return filename1 > filename2
-
-    def ftp_fetch(self, credentials: list):
-        host, port, user, passwd, directory = credentials
-
-        print(f"🌐 Connecting to FTP server: {host}:{port}")
-        # Connect to FTP
-        ftp = FTP()
-        ftp.connect(host, int(port))
-        ftp.login(user=user, passwd=passwd)
-        ftp.cwd(directory)
-        print(f"   ✅ Connected and logged in to {directory}")
-
-        # Get file list and check which files to download
-        print("📂 Getting file list from FTP server...")
-        self.files = ftp.nlst()
-        print(f"   📋 Found {len(self.files)} files on FTP server")
-        
-        # Check tracking file to determine which files to download
-        self.file_check()  # This must set self.filter_filenames
-
-        if len(self.filter_filenames) != 90:
-            print(f"   ⚠️ Found {len(self.filter_filenames)} newer files, but expected 90")
-            return False
-
-        # Download filtered files
-        if self.filter_filenames:
-            print(f"⬇️ Downloading {len(self.filter_filenames)} files...")
-            for i, filename in enumerate(self.filter_filenames, 1):
-                remote_filename = os.path.split(filename)[-1]
-                print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
-                with open(filename, "wb") as f:
-                    ftp.retrbinary(f"RETR {remote_filename}", f.write)
-            
-            # Update tracking file with the last processed file
-            last_file = os.path.split(self.filter_filenames[-1])[-1]
-            print(f"📝 Updating tracking file with: {last_file}")
-            with open(self.in_dir + "/tracking.txt", "w") as f:
-                f.write(f"{last_file}\n")
-                f.close()
-        else:
-            print("⏭️ No new files to download")
-
-        ftp.quit()
-        print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
-        return True
-
-    def merge_files(self, preserve_existing=True):
-        segment_dir = self.in_dir + "segment"
-        os.makedirs(segment_dir, exist_ok=True)
-
-        # Only delete existing segment files if preserve_existing is False
-        if not preserve_existing and os.path.exists(segment_dir):
-            for file in os.listdir(segment_dir):
-                if file.endswith(".csv"):
-                    os.remove(os.path.join(segment_dir, file))
-            print(f"Cleaned up existing segment files in {segment_dir}")
-        elif preserve_existing and os.path.exists(segment_dir):
-            existing_files = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
-            if existing_files:
-                print(
-                    f"Preserving {len(existing_files)} existing segment files in {segment_dir}"
-                )
-
-        # Merge all downloaded files into one segment
-        if self.filter_filenames:
-            segment_files = self.filter_filenames
-            print(
-                f"Processing segment with {len(segment_files)} files: {segment_files[0]} to {segment_files[-1]}"
-            )
-
-            # Read and concatenate the files in the current segment
-            segment_data_list = []
-            for file in segment_files:
-                try:
-                    # Load CSV file, skip first header row, and drop the unit row
-                    data = pd.read_csv(file, skiprows=1, engine="python")
-                    try:
-                        data = data.drop(index="[%Y-%m-%d %H:%M:%S]")
-                    except:
-                        data = data.drop(index='["%Y-%m-%d %H:%M:%S"]')
-                    segment_data_list.append(data)
-                except Exception as e:
-                    print(f"Error reading file {file}: {e}")
-                    continue  # Skip to the next file if there's an error
-
-            if segment_data_list:  # Only process if there's data to concatenate
-                concatenated_segment = pd.concat(segment_data_list)
-
-                # Extract timestamps from the first and last rows of the segment
-                try:
-                    start_time = (
-                        concatenated_segment.index[0]
-                        .replace(" ", "_")
-                        .replace(":", "-")
-                    )
-                    end_time = (
-                        concatenated_segment.index[-1]
-                        .replace(" ", "_")
-                        .replace(":", "-")
-                    )
-                except Exception as e:
-                    print(f"Error extracting timestamps: {e}")
-                    start_time = "segment_start"
-                    end_time = "segment_end"
-
-                # Create the output filename
-                output_filename = f"{end_time}.csv"
-                output_filepath = os.path.join(self.in_dir + "segment", output_filename)
-
-                # Save to file immediately
-                concatenated_segment.to_csv(output_filepath, index=True)
-                print(f"Saved segment to {output_filepath}")
-                
-                # Update tracking file with the last processed file in this segment
-                with open(self.in_dir + "/tracking.txt", "w") as f:
-                    f.write(f"{os.path.split(segment_files[-1])[-1]}\n")
-                    f.close()
+            print(f"❌ Error loading tracking file: {e}")
+            return []
+    
+    def _save_tracking(self, segment_name):
+        """Save tracking information for processed segments."""
+        try:
+            with open(self.tracking_file, 'a') as f:
+                f.write(f"{segment_name}\n")
+            print(f"📝 Saved segment tracking: {segment_name}")
+        except Exception as e:
+            print(f"❌ Error saving segment tracking: {e}")
+    
+    def _load_raw_tracking(self):
+        """Load tracking information for latest raw CSV file processed from control.json."""
+        try:
+            if os.path.exists("control.json"):
+                with open("control.json", 'r') as f:
+                    control_data = json.load(f)
+                    tracking_info = control_data.get('tracking', {})
+                    latest_file = tracking_info.get('latest_raw_csv_processed', None)
+                    if latest_file:
+                        print(f"📋 Loaded latest processed file from control.json: {latest_file}")
+                    return latest_file
             else:
-                print(
-                    f"No valid data found for segment starting with {segment_files[0]}."
-                )
-
-            # Clean up downloaded files
-            for file in self.filter_filenames:
-                os.unlink(file)
-
-            return start_time, end_time
-
+                print("📋 No control.json file found. Starting fresh.")
+                return None
+        except Exception as e:
+            print(f"❌ Error loading tracking from control.json: {e}")
+            return None
+    
+    def _save_raw_tracking(self, latest_file):
+        """Save tracking information for latest raw CSV file processed to control.json."""
+        try:
+            # Read existing control.json
+            if os.path.exists("control.json"):
+                with open("control.json", 'r') as f:
+                    control_data = json.load(f)
+            else:
+                control_data = {}
+            
+            # Initialize tracking section if it doesn't exist
+            if 'tracking' not in control_data:
+                control_data['tracking'] = {}
+            
+            # Update tracking information
+            control_data['tracking']['latest_raw_csv_processed'] = latest_file
+            control_data['tracking']['last_updated'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            control_data['tracking']['description'] = 'Latest raw CSV file processed by FFT system'
+            
+            # Save updated control.json
+            with open("control.json", 'w') as f:
+                json.dump(control_data, f, indent=4)
+            print(f"📝 Saved raw CSV tracking to control.json: {latest_file}")
+        except Exception as e:
+            print(f"❌ Error saving tracking to control.json: {e}")
+    
+    def reset_raw_tracking(self):
+        """Reset the raw CSV tracking to start from the beginning."""
+        try:
+            # Read existing control.json
+            if os.path.exists("control.json"):
+                with open("control.json", 'r') as f:
+                    control_data = json.load(f)
+                
+                # Remove tracking information
+                if 'tracking' in control_data:
+                    control_data['tracking'].pop('latest_raw_csv_processed', None)
+                    control_data['tracking'].pop('last_updated', None)
+                    control_data['tracking'].pop('description', None)
+                
+                # Save updated control.json
+                with open("control.json", 'w') as f:
+                    json.dump(control_data, f, indent=4)
+            
+            self.latest_raw_csv_processed = None
+            print("🔄 Raw CSV tracking has been reset. Next run will process all available files.")
+        except Exception as e:
+            print(f"❌ Error resetting tracking in control.json: {e}")
+    
+    def get_tracking_status(self):
+        """Get the current tracking status."""
+        # Get additional info from control.json tracking section
+        raw_tracking_info = {}
+        if os.path.exists("control.json"):
+            try:
+                with open("control.json", 'r') as f:
+                    control_data = json.load(f)
+                    tracking_info = control_data.get('tracking', {})
+                    raw_tracking_info = {
+                        'last_updated': tracking_info.get('last_updated', 'Unknown'),
+                        'description': tracking_info.get('description', 'No description')
+                    }
+            except Exception as e:
+                raw_tracking_info = {'error': f'Failed to read control.json: {e}'}
+        
+        status = {
+            'segment_tracking_file': self.tracking_file,
+            'raw_csv_tracking_source': 'control.json',
+            'processed_segments_count': len(self.processed_segments),
+            'latest_raw_csv_processed': self.latest_raw_csv_processed,
+            'raw_tracking_info': raw_tracking_info,
+            'output_directory': self.output_dir,
+            'segment_directory': self.segment_dir
+        }
+        return status
+    
+    def set_raw_tracking(self, filename, description=None):
+        """Set the raw CSV tracking to a specific filename."""
+        if not filename:
+            print("❌ Invalid filename provided.")
+            return False
+        
+        # Verify the file exists in the data directory
+        all_files = self._get_all_csv_files()
+        file_exists = any(os.path.basename(f) == filename for f in all_files)
+        
+        if not file_exists:
+            print(f"⚠️ Warning: File '{filename}' not found in data directory.")
+            print("Setting tracking anyway, but this may cause issues.")
+        
+        # Save with custom description if provided
+        if description:
+            try:
+                # Read existing control.json
+                if os.path.exists("control.json"):
+                    with open("control.json", 'r') as f:
+                        control_data = json.load(f)
+                else:
+                    control_data = {}
+                
+                # Initialize tracking section if it doesn't exist
+                if 'tracking' not in control_data:
+                    control_data['tracking'] = {}
+                
+                # Update tracking information with custom description
+                control_data['tracking']['latest_raw_csv_processed'] = filename
+                control_data['tracking']['last_updated'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                control_data['tracking']['description'] = description
+                
+                # Save updated control.json
+                with open("control.json", 'w') as f:
+                    json.dump(control_data, f, indent=4)
+                print(f"📝 Saved raw CSV tracking to control.json with custom description: {filename}")
+            except Exception as e:
+                print(f"❌ Error saving tracking to control.json: {e}")
+                return False
+        else:
+            self._save_raw_tracking(filename)
+        
+        self.latest_raw_csv_processed = filename
+        print(f"✅ Raw CSV tracking set to: {filename}")
+        return True
+    
+    def preview_processing(self):
+        """Preview what files will be processed in the next run."""
+        new_files = self._get_new_csv_files()
+        
+        if not new_files:
+            print("📋 No new files to process.")
+            return
+        
+        print(f"📋 Preview: {len(new_files)} new files will be processed:")
+        print(f"   From: {os.path.basename(new_files[0])}")
+        print(f"   To: {os.path.basename(new_files[-1])}")
+        
+        # Show time range
+        if new_files:
+            first_timestamp = self._extract_timestamp_from_filename(new_files[0])
+            last_timestamp = self._extract_timestamp_from_filename(new_files[-1])
+            if first_timestamp and last_timestamp:
+                print(f"   Time range: {first_timestamp} to {last_timestamp}")
+        
+        # Estimate segments with validation
+        print(f"   Files per segment: {self.n_files}")
+        print(f"   Expected files per segment: {self.n_files}")
+        
+        estimated_segments = self._group_files_by_segments(new_files)
+        print(f"   Valid segments: {len(estimated_segments)}")
+        
+        # Show segment details
+        for i, segment in enumerate(estimated_segments):
+            print(f"     Segment {i+1}: {len(segment['files'])} files ({segment['start_time']} to {segment['end_time']})")
+        
+        print()
+    
+    def _get_all_csv_files(self):
+        """Get all CSV files from the year/month/day/hour folder structure."""
+        pattern = os.path.join(self.data_dir, "*", "*", "*", "*", "*.csv")
+        files = glob.glob(pattern)
+        return sorted(files)
+    
+    def _get_new_csv_files(self):
+        """Get only new CSV files that haven't been processed yet."""
+        all_files = self._get_all_csv_files()
+        
+        if not all_files:
+            return []
+        
+        # If no tracking exists, start from the beginning
+        if self.latest_raw_csv_processed is None:
+            print("No previous tracking found. Starting from the first available file.")
+            return all_files
+        
+        # Find the index of the last processed file
+        try:
+            last_processed_index = -1
+            for i, file in enumerate(all_files):
+                if os.path.basename(file) == self.latest_raw_csv_processed:
+                    last_processed_index = i
+                    break
+            
+            if last_processed_index == -1:
+                print(f"Warning: Last processed file '{self.latest_raw_csv_processed}' not found in current file list.")
+                print("Starting from the first available file.")
+                return all_files
+            
+            # Return only files after the last processed one
+            new_files = all_files[last_processed_index + 1:]
+            if new_files:
+                print(f"Found {len(new_files)} new CSV files to process (after {self.latest_raw_csv_processed})")
+            else:
+                print("No new CSV files found to process.")
+            
+            return new_files
+            
+        except Exception as e:
+            print(f"Error determining new files: {e}")
+            print("Starting from the first available file.")
+            return all_files
+    
+    def _extract_timestamp_from_filename(self, filepath):
+        """Extract timestamp from acquisition filename format."""
+        filename = os.path.basename(filepath)
+        # Format: daq_data_YYYYMMDD_HHMMSS.csv
+        pattern = r'daq_data_(\d{8}_\d{6})\.csv'
+        match = re.search(pattern, filename)
+        if match:
+            timestamp_str = match.group(1)
+            timestamp = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
+            return timestamp
+        return None
+    
+    def _extract_timestamp_from_filename_rounded(self, filepath):
+        """Extract timestamp from acquisition filename format and round to 15-minute interval."""
+        filename = os.path.basename(filepath)
+        # Format: daq_data_YYYYMMDD_HHMMSS.csv
+        pattern = r'daq_data_(\d{8}_\d{6})\.csv'
+        match = re.search(pattern, filename)
+        if match:
+            timestamp_str = match.group(1)
+            timestamp = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
+            # Round to 15-minute interval
+            return self._round_timestamp_to_15min(timestamp)
+        return None
+    
+    def _group_files_by_segments(self, files):
+        """Group files into segments based on n_files."""
+        if not files:
+            return []
+        
+        segments = []
+        current_segment = []
+        current_segment_start = None
+        
+        # Use n_files parameter for segment validation
+        expected_files_per_segment = self.n_files
+        
+        print(f"📊 Segment validation: expecting {expected_files_per_segment} files per segment")
+        
+        for file in files:
+            timestamp = self._extract_timestamp_from_filename_rounded(file)
+            if timestamp is None:
+                continue
+                
+            # Start new segment if this is the first file
+            if current_segment_start is None:
+                current_segment_start = timestamp
+                current_segment = [file]
+            else:
+                # Add file to current segment
+                current_segment.append(file)
+                
+                # Check if current segment has enough files
+                if len(current_segment) >= expected_files_per_segment:
+                    segments.append({
+                        'files': current_segment,
+                        'start_time': current_segment_start,
+                        'end_time': self._extract_timestamp_from_filename_rounded(current_segment[-1])
+                    })
+                    print(f"   ✅ Created segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
+                    
+                    # Start new segment
+                    current_segment = []
+                    current_segment_start = None
+        
+        # Check if the last segment has enough files
+        if current_segment:
+            if len(current_segment) >= expected_files_per_segment:
+                segments.append({
+                    'files': current_segment,
+                    'start_time': current_segment_start,
+                    'end_time': self._extract_timestamp_from_filename_rounded(current_segment[-1])
+                })
+                print(f"   ✅ Created final segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
+            else:
+                print(f"   ⚠️ Skipping incomplete final segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
+                print(f"      Time range: {current_segment_start} to {self._extract_timestamp_from_filename_rounded(current_segment[-1])}")
+        
+        print(f"📊 Segment grouping complete: {len(segments)} valid segments created")
+        return segments
+    
+    def _get_unprocessed_segments(self):
+        """Get segments that haven't been processed yet."""
+        # Get only new CSV files that haven't been processed yet
+        new_files = self._get_new_csv_files()
+        
+        if not new_files:
+            return []
+        
+        # Group the new files into segments
+        new_segments = self._group_files_by_segments(new_files)
+        
+        # Filter out segments that have already been processed
+        unprocessed_segments = []
+        for segment in new_segments:
+            # Use timestamp from last merged file for segment name (new format)
+            last_file_timestamp = self._extract_timestamp_from_filename(segment['files'][-1])
+            segment_name = f"{last_file_timestamp.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+            if segment_name not in self.processed_segments:
+                unprocessed_segments.append(segment)
+            else:
+                print(f"   ⏭️ Skipping already processed segment: {segment_name}")
+        
+        return unprocessed_segments
+    
+    def process_new_segments(self):
+        """Process new segments from the acquisition data."""
+        unprocessed_segments = self._get_unprocessed_segments()
+        
+        if not unprocessed_segments:
+            print("No new segments to process.")
+            return []
+        
+        print(f"Found {len(unprocessed_segments)} unprocessed segments")
+        
+        # Limit number of segments to process based on n_batches
+        if self.n_batches > 0:
+            max_segments_to_process = self.n_batches
+            if len(unprocessed_segments) > max_segments_to_process:
+                unprocessed_segments = unprocessed_segments[:max_segments_to_process]
+                print(f"Processing {len(unprocessed_segments)} segments (limited by n_batches={self.n_batches})")
+            else:
+                print(f"Processing {len(unprocessed_segments)} segments (all available)")
+        
+        processed_segment_names = []
+        latest_raw_file_processed = self.latest_raw_csv_processed
+        
+        for i, segment in enumerate(unprocessed_segments):
+            print(f"\n=== Processing Segment {i+1}/{len(unprocessed_segments)} ===")
+            print(f"Time range: {segment['start_time']} to {segment['end_time']}")
+            print(f"Files: {len(segment['files'])}")
+            
+            # Create segment file - use timestamp from last merged file in the format YYYY-MM-DD_HH-MM-SS
+            last_file_timestamp = self._extract_timestamp_from_filename(segment['files'][-1])
+            segment_name = f"{last_file_timestamp.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+            segment_filepath = os.path.join(self.segment_dir, segment_name)
+            
+            # Merge files into segment
+            self._merge_files_to_segment(segment['files'], segment_filepath)
+            
+            # Mark as processed
+            self._save_tracking(segment_name)
+            self.processed_segments.append(segment_name)
+            processed_segment_names.append(segment_name)
+            
+            # Track the latest raw CSV file processed in this segment
+            if segment['files']:
+                latest_file_in_segment = os.path.basename(segment['files'][-1])
+                if latest_raw_file_processed is None or latest_file_in_segment > latest_raw_file_processed:
+                    latest_raw_file_processed = latest_file_in_segment
+            
+            print(f"✅ Created segment: {segment_name}")
+        
+        # Update the raw CSV tracking
+        if latest_raw_file_processed and latest_raw_file_processed != self.latest_raw_csv_processed:
+            self._save_raw_tracking(latest_raw_file_processed)
+            self.latest_raw_csv_processed = latest_raw_file_processed
+            print(f"📝 Updated raw CSV tracking to: {latest_raw_file_processed}")
+        
+        return processed_segment_names
+    
+    def _merge_files_to_segment(self, files, output_filepath):
+        """Merge multiple CSV files into a single segment file."""
+        segment_data_list = []
+        
+        for file in files:
+            try:
+                # Read CSV file (acquisition format has header)
+                data = pd.read_csv(file)
+                segment_data_list.append(data)
+                print(f"   📄 Read {len(data)} rows from {os.path.basename(file)}")
+            except Exception as e:
+                print(f"   ❌ Error reading {file}: {e}")
+                continue
+        
+        if segment_data_list:
+            # Concatenate all data
+            concatenated_data = pd.concat(segment_data_list, ignore_index=True)
+            
+            # Sort by timestamp
+            if 'TIMESTAMP' in concatenated_data.columns:
+                concatenated_data['TIMESTAMP'] = pd.to_datetime(concatenated_data['TIMESTAMP'])
+                concatenated_data = concatenated_data.sort_values('TIMESTAMP')
+                concatenated_data.set_index('TIMESTAMP', inplace=True)
+            
+            # Save segment file
+            concatenated_data.to_csv(output_filepath)
+            print(f"   💾 Saved {len(concatenated_data)} rows to {os.path.basename(output_filepath)}")
+        else:
+            print(f"   ⚠️ No valid data found for segment")
+    
     def fit_trend(self, y, smoothing_factor=None, outlier_sigma=1.5, return_cleaned=True, max_threshold=None):
         y = np.asarray(y)
         x = np.arange(len(y))
@@ -259,14 +553,12 @@ class FFT:
             save_plots (bool): Whether to save plots to plots folder (default: True)
             reprocess_all (bool): Whether to reprocess all data in segment folder (default: False)
         """
-        segment_dir = self.in_dir + "segment"
-
-        if not os.path.exists(segment_dir):
-            print("No segment directory found. Run merge_files() first.")
+        if not os.path.exists(self.segment_dir):
+            print("No segment directory found. Run process_new_segments() first.")
             return None
 
         # Get all CSV files in segment directory
-        all_csv_files = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
+        all_csv_files = [f for f in os.listdir(self.segment_dir) if f.endswith(".csv")]
         all_csv_files.sort()
 
         if not all_csv_files:
@@ -290,7 +582,7 @@ class FFT:
 
         # Process each CSV file
         for filename in files_to_process:
-            file_path = os.path.join(segment_dir, filename)
+            file_path = os.path.join(self.segment_dir, filename)
 
             print(f"Processing file: {filename}")
 
@@ -335,7 +627,7 @@ class FFT:
                 
                 # Filter frequencies and corresponding amplitudes between freq_min and freq_max
                 # Only apply frequency filtering to specific columns
-                if "SC" in column or "SK" in column or "HL_var_1" in column or "HL_var_2" in column:
+                if "Current_(mA)_ai" in column:
                     mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
                     filtered_freq = freq_no_dc[mask]
                     filtered_amplitudes = amplitudes_no_dc[mask]
@@ -363,8 +655,8 @@ class FFT:
 
                 # Create and save frequency vs amplitude plot if requested
                 if save_plots:
-                    # Create plots directory if it doesn't exist
-                    plots_dir = os.path.join(self.in_dir, "plots")
+                    # Create plots directory if it doesn't exist (in output directory)
+                    plots_dir = os.path.join(self.output_dir, "plots")
                     os.makedirs(plots_dir, exist_ok=True)
 
                     # Create plot filename (remove .csv extension and clean up)
@@ -387,7 +679,7 @@ class FFT:
                     plt.plot(freq_no_dc, amplitudes_no_dc, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
                     
                     # Highlight the frequency range for this mode
-                    if "SC" in column or "SK" in column or "HL_var_1" in column or "HL_var_2" in column:
+                    if "Current_(mA)_ai" in column:
                         # Show filtered range prominently
                         mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
                         plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8, 
@@ -398,293 +690,319 @@ class FFT:
                         plt.axvline(x=freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {freq_min}-{freq_max} Hz')
                         plt.axvline(x=freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
                         
-                        # Mark the filtered peak (peak within the range)
-                        plt.axvline(x=max_frequency, color='green', linestyle='--', linewidth=2, 
-                                   label=f'Filtered Peak: {max_frequency:.3f} Hz')
-                        plt.annotate(f'Filtered Peak\n{max_frequency:.3f} Hz\nAmp: {max_amplitude:.3f}', 
-                                   xy=(max_frequency, max_amplitude),
-                                   xytext=(max_frequency + (freq_no_dc.max() - freq_no_dc.min()) * 0.05, 
-                                          max_amplitude * 1.2),
-                                   arrowprops=dict(arrowstyle='->', color='green', alpha=0.8),
-                                   fontsize=10, ha='center',
-                                   bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgreen", alpha=0.8))
+                        # Highlight the peak within the filtered range
+                        plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5, 
+                                  label=f'Peak: {max_frequency:.3f} Hz, {max_amplitude:.6f}')
                     else:
-                        # For non-SC/SK/HL_var columns, show the entire spectrum more prominently
-                        plt.plot(freq_no_dc, amplitudes_no_dc, "b-", linewidth=2, alpha=0.8, label="Full Spectrum")
-                        plt.scatter(freq_no_dc, amplitudes_no_dc, c="blue", s=20, alpha=0.6)
+                        # For non-filtered columns, just highlight the overall peak
+                        plt.scatter(overall_peak_freq, overall_peak_amp, c="red", s=100, zorder=5, 
+                                  label=f'Peak: {overall_peak_freq:.3f} Hz, {overall_peak_amp:.6f}')
                     
-                    # Mark the overall segment peak (might be outside filter range)
-                    plt.axvline(x=overall_peak_freq, color='red', linestyle='-', linewidth=2, 
-                               label=f'Segment Peak: {overall_peak_freq:.3f} Hz')
-                    plt.annotate(f'Segment Peak\n{overall_peak_freq:.3f} Hz\nAmp: {overall_peak_amp:.3f}', 
-                               xy=(overall_peak_freq, overall_peak_amp),
-                               xytext=(overall_peak_freq - (freq_no_dc.max() - freq_no_dc.min()) * 0.05, 
-                                      overall_peak_amp * 1.2),
-                               arrowprops=dict(arrowstyle='->', color='red', alpha=0.8),
-                               fontsize=10, ha='center',
-                               bbox=dict(boxstyle="round,pad=0.3", facecolor="yellow", alpha=0.8))
-                    
-                    plt.title(f"Frequency vs Amplitude Spectrum: {column} in {filename}")
                     plt.xlabel("Frequency (Hz)")
                     plt.ylabel("Amplitude")
-                    plt.grid(True, alpha=0.3)
+                    plt.title(f"FFT Analysis: {column} - {plot_filename}")
                     plt.legend()
-
+                    plt.grid(True, alpha=0.3)
                     plt.tight_layout()
-                    # Save plot
                     plt.savefig(plot_path, dpi=300, bbox_inches="tight")
-                    plt.close()  # Close to free memory
+                    plt.close()
+                    print(f"   📊 Saved plot: {plot_path}")
 
-                    print(f"   📊 Frequency vs Amplitude plot saved: {plot_path}")
+            print(f"✅ Processed {valid_column_count} valid columns from {filename}")
 
-            print(f"   ✅ Processed {valid_column_count} valid columns")
+        # Convert results to DataFrame and save to CSV files
+        if fft_results:
+            # Create DataFrames for frequencies and amplitudes
+            freq_data = {}
+            amp_data = {}
 
-        # Create DataFrames for frequencies and amplitudes
-        df = pd.DataFrame.from_dict(fft_results, orient="index")  # index = filenames
-        df.index.name = "Timestamp"
+            for filename, results in fft_results.items():
+                # Extract timestamp from filename for indexing
+                timestamp_str = filename.replace(".csv", "")
+                try:
+                    # Parse the timestamp from segment filename (new format: YYYY-MM-DD_HH-MM-SS)
+                    timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S")
+                    # Round to 15-minute interval
+                    timestamp = self._round_timestamp_to_15min(timestamp)
+                except:
+                    # Fallback to old format if new format fails
+                    try:
+                        start_time_str = timestamp_str.split("_")[0:2]  # YYYYMMDD_HHMMSS
+                        timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S")
+                        timestamp = self._round_timestamp_to_15min(timestamp)
+                    except:
+                        timestamp = datetime.now()  # Final fallback
 
-        # Clean up index names (remove '.csv' and replace '_' with '/' and '-' with ':')
-        df.index = (pd.to_datetime(
-            df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
-            format="%Y-%m-%d %H-%M-%S",
-        ) + timedelta(hours=7, minutes=0, seconds=0)).strftime("%Y-%m-%d %H:%M:%S")
+                for key, value in results.items():
+                    if key.endswith("_freq"):
+                        column_name = key.replace("_freq", "")
+                        if column_name not in freq_data:
+                            freq_data[column_name] = {}
+                        freq_data[column_name][timestamp] = value
+                    elif key.endswith("_amp"):
+                        column_name = key.replace("_amp", "")
+                        if column_name not in amp_data:
+                            amp_data[column_name] = {}
+                        amp_data[column_name][timestamp] = value
 
-        # Separate frequencies and amplitudes
-        freq_columns = [col for col in df.columns if col.endswith("_freq")]
-        amp_columns = [col for col in df.columns if col.endswith("_amp")]
+            # Create and save frequency DataFrame
+            if freq_data:
+                df_freq = pd.DataFrame(freq_data)
+                df_freq.index.name = "Timestamp"
+                # Format timestamp index to full datetime format
+                df_freq.index = df_freq.index.strftime('%Y-%m-%d %H:%M:%S')
+                df_freq.to_csv(output_f)
+                print(f"✅ Saved frequency data to {output_f}")
 
-        df_freq = df[freq_columns] if freq_columns else pd.DataFrame()
-        df_amp = df[amp_columns] if amp_columns else pd.DataFrame()
+            # Create and save amplitude DataFrame
+            if amp_data:
+                df_amp = pd.DataFrame(amp_data)
+                df_amp.index.name = "Timestamp"
+                # Format timestamp index to full datetime format
+                df_amp.index = df_amp.index.strftime('%Y-%m-%d %H:%M:%S')
+                df_amp.to_csv(output_a)
+                print(f"✅ Saved amplitude data to {output_a}")
 
-        # Display the results
-        print("\nFFT Analysis Results:")
-        print("Frequencies:")
-        print(df_freq.head())
-        print("\nAmplitudes:")
-        print(df_amp.head())
+            return df_amp if amp_data else None
+        else:
+            print("❌ No valid FFT results to save")
+            return None
 
-        # Save raw FFT results (always append) with proper suffixes
-        if not df_freq.empty:
-            # Add _freq suffix to column names
-            df_freq_clean = df_freq.copy()
-            df_freq_clean.columns = [
-                col.replace("_freq", "") + "_freq" for col in df_freq_clean.columns
-            ]
-
-            # Always append, write header only if file doesn't exist
-            header_f = not os.path.exists(output_f)
-            df_freq_clean.to_csv(output_f, mode="a", header=header_f)
-            print(f"Raw frequencies appended to: {output_f}")
-
-        if not df_amp.empty:
-            # Add _amp suffix to column names
-            df_amp_clean = df_amp.copy()
-            df_amp_clean.columns = [
-                col.replace("_amp", "") + "_amp" for col in df_amp_clean.columns
-            ]
-
-            # Always append, write header only if file doesn't exist
-            header_a = not os.path.exists(output_a)
-            df_amp_clean.to_csv(output_a, mode="a", header=header_a)
-            print(f"Raw amplitudes appended to: {output_a}")
-            
-        # Return raw data
-        return df
-    
     def apply_timestamp_trend_fitting(self, output_a, output_f):
         """
-        Apply trend fitting to timestamp data from output_a and output_f files.
+        Apply trend fitting to the FFT output files.
         
         Args:
             output_a (str): Path to amplitude output file
             output_f (str): Path to frequency output file
             
         Returns:
-            tuple: (df_freq_fitted, df_amp_fitted) - DataFrames with trend-fitted data
+            tuple: (df_freq_fitted, df_amp_fitted) - DataFrames with trend fitting applied
         """
-        df_freq_fitted = pd.DataFrame()
-        df_amp_fitted = pd.DataFrame()
+        df_freq_fitted = None
+        df_amp_fitted = None
         
-        # Process frequency file
+        # Process frequency data
         if os.path.exists(output_f):
-            try:
-                df_freq = pd.read_csv(output_f, index_col='Timestamp')
-                df_freq.index = pd.to_datetime(df_freq.index)
-                df_freq_fitted = df_freq.copy()
-                
-                print(f"Applying timestamp trend fitting to frequency data from {output_f}")
-                
-                for col in df_freq.columns:
-                    values = df_freq[col].dropna()
-                    if len(values) >= 4:
-                        try:
-                            fitted_values = self.fit_trend(values.values)
-                            # Ensure fitted_values is a 1D array and assign element by element
-                            fitted_values = np.array(fitted_values).flatten()
-                            for i, idx in enumerate(values.index):
-                                if i < len(fitted_values):
-                                    df_freq_fitted.loc[idx, col] = fitted_values[i]
-                            print(f"   ✅ Applied timestamp trend fitting to frequency column: {col}")
-                        except Exception as e:
-                            print(f"   ⚠️ Timestamp trend fitting failed for frequency column {col}: {e}")
-                    else:
-                        print(f"   ⚠️ Skipping timestamp trend fitting for {col}: insufficient data points ({len(values)})")
-                
-                # Save fitted frequency data
-                fitted_output_f = output_f.replace('.csv', '_fitted.csv')
-                df_freq_fitted.to_csv(fitted_output_f)
-                print(f"Timestamp trend-fitted frequencies saved to: {fitted_output_f}")
-                
-            except Exception as e:
-                print(f"Error processing frequency file {output_f}: {e}")
+            print(f"📊 Applying trend fitting to frequency data: {output_f}")
+            df_freq = pd.read_csv(output_f, index_col=0)
+            df_freq.index = pd.to_datetime(df_freq.index)
+            
+            df_freq_fitted = df_freq.copy()
+            for column in df_freq.columns:
+                if len(df_freq[column].dropna()) > 10:  # Need enough data points
+                    cleaned_data = self.fit_trend(df_freq[column].dropna())
+                    df_freq_fitted.loc[df_freq[column].dropna().index, column] = cleaned_data
+                    print(f"   ✅ Applied trend fitting to {column}")
+                else:
+                    print(f"   ⚠️ Insufficient data for trend fitting in {column}")
+            
+            # Save fitted frequency data
+            fitted_freq_file = output_f.replace('.csv', '_fitted.csv')
+            df_freq_fitted.to_csv(fitted_freq_file)
+            print(f"💾 Saved fitted frequency data to {fitted_freq_file}")
         
-        # Process amplitude file
+        # Process amplitude data
         if os.path.exists(output_a):
-            try:
-                df_amp = pd.read_csv(output_a, index_col='Timestamp')
-                df_amp.index = pd.to_datetime(df_amp.index)
-                df_amp_fitted = df_amp.copy()
-                
-                print(f"Applying timestamp trend fitting to amplitude data from {output_a}")
-                
-                for col in df_amp.columns:
-                        values = df_amp[col].dropna()
-                        if len(values) >= 4:
-                            try:
-                                fitted_values = self.fit_trend(values.values)
-                                # Ensure fitted_values is a 1D array and assign element by element
-                                fitted_values = np.array(fitted_values).flatten()
-                                for i, idx in enumerate(values.index):
-                                    if i < len(fitted_values):
-                                        df_amp_fitted.loc[idx, col] = fitted_values[i]
-                                print(f"   ✅ Applied timestamp trend fitting to amplitude column: {col}")
-                            except Exception as e:
-                                print(f"   ⚠️ Timestamp trend fitting failed for amplitude column {col}: {e}")
-                        else:
-                            print(f"   ⚠️ Skipping timestamp trend fitting for {col}: insufficient data points ({len(values)})")
-                
-                # Save fitted amplitude data
-                fitted_output_a = output_a.replace('.csv', '_fitted.csv')
-                df_amp_fitted.to_csv(fitted_output_a)
-                print(f"Timestamp trend-fitted amplitudes saved to: {fitted_output_a}")
-                
-            except Exception as e:
-                print(f"Error processing amplitude file {output_a}: {e}")
+            print(f"📊 Applying trend fitting to amplitude data: {output_a}")
+            df_amp = pd.read_csv(output_a, index_col=0)
+            df_amp.index = pd.to_datetime(df_amp.index)
+            
+            df_amp_fitted = df_amp.copy()
+            for column in df_amp.columns:
+                if len(df_amp[column].dropna()) > 10:  # Need enough data points
+                    cleaned_data = self.fit_trend(df_amp[column].dropna())
+                    df_amp_fitted.loc[df_amp[column].dropna().index, column] = cleaned_data
+                    print(f"   ✅ Applied trend fitting to {column}")
+                else:
+                    print(f"   ⚠️ Insufficient data for trend fitting in {column}")
+            
+            # Save fitted amplitude data
+            fitted_amp_file = output_a.replace('.csv', '_fitted.csv')
+            df_amp_fitted.to_csv(fitted_amp_file)
+            print(f"💾 Saved fitted amplitude data to {fitted_amp_file}")
         
         return df_freq_fitted, df_amp_fitted
-    
-    def plot_timestamp_results(self, df_freq_raw, df_freq_fitted, df_amp_raw, df_amp_fitted, mode_code):
-        """Plot frequency results over time with amplitude values as labels"""
-        plots_dir = os.path.join(self.in_dir, "plots")
-        os.makedirs(plots_dir, exist_ok=True)
+
+    def publish_mqtt_results(self, control, output_a, output_f, mode_code):
+        """
+        Publish FFT results to MQTT.
         
-        # Plot frequency results with amplitude labels
-        if not df_freq_raw.empty and not df_freq_fitted.empty:
-            for col in df_freq_raw.columns:
-                fitted_col = col.replace("_freq", "")
-                if fitted_col in df_freq_fitted.columns:
-                    # Find corresponding amplitude data
-                    amp_col_raw = fitted_col + "_amp"
-                    amp_col_fitted = fitted_col
+        Args:
+            control (dict): Control configuration
+            output_a (str): Amplitude output file path
+            output_f (str): Frequency output file path
+            mode_code (str): Mode code for this analysis
+        """
+        if not control.get("mqtt", {}).get("enabled", False):
+            print(f"MQTT publishing is disabled for mode {mode_code}")
+            return
+        
+        try:
+            # Check if output files exist
+            output_files = []
+            if os.path.exists(output_a):
+                output_files.append(output_a)
+            if os.path.exists(output_f):
+                output_files.append(output_f)
+            
+            if not output_files:
+                print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
+                return
+
+            print(f"Publishing data for mode {mode_code} from CSV files...")
+
+            mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=control["mqtt"]["client_id"])
+            mqtt_client.username_pw_set(control["mqtt"]["access_token"]["raw_acc"], None)
+            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
+            mqtt_client.loop_start()
+
+            # Get latest published timestamp for this mode
+            latest_published_key = f"latest_published_{mode_code}"
+            latest_published = control.get("mqtt", {}).get(latest_published_key, None)
+            
+            latest_published_timestamp = None
+
+            for file in output_files:
+                try:
+                    df = pd.read_csv(file)
+                    df.set_index("Timestamp", inplace=True)
+                    df.index = pd.to_datetime(df.index)
                     
-                    # Check if amplitude data exists for this column
-                    has_amp_data = (not df_amp_raw.empty and amp_col_raw in df_amp_raw.columns and 
-                                  not df_amp_fitted.empty and amp_col_fitted in df_amp_fitted.columns)
+                    # Round timestamps to 15-minute intervals for comparison
+                    df.index = df.index.map(self._round_timestamp_to_15min)
+
+                    # Filter data to only include records after the latest published timestamp
+                    if latest_published:
+                        latest_published_dt = pd.to_datetime(latest_published)
+                        latest_published_dt = self._round_timestamp_to_15min(latest_published_dt)
+                        df = df[df.index > latest_published_dt]
+                        print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
+                    else:
+                        print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
                     
-                    plt.figure(figsize=(15, 8))
-                    
-                    # Subplot 1: Raw frequency results over time with amplitude labels
-                    plt.subplot(2, 1, 1)
-                    plt.plot(df_freq_raw.index, df_freq_raw[col], "bo-", linewidth=2, markersize=4, alpha=0.7, label="Raw Frequency Results")
-                    
-                    # Add amplitude label for peak frequency if amplitude data is available
-                    if has_amp_data:
-                        # Find the peak frequency (maximum frequency value) in this dataset
-                        peak_idx = df_freq_raw[col].idxmax()
-                        peak_freq = df_freq_raw.loc[peak_idx, col]
-                        peak_amp = df_amp_raw.loc[peak_idx, amp_col_raw]
+                    if df.empty:
+                        print(f"No new data to publish from {file}")
+                        continue
+
+                    # Convert index back to string format for publishing
+                    df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
+
+                    # Columns already have _amp or _freq suffixes from the file
+                    print(f"Publishing {len(df)} new records from {file}")
+
+                    published_count = 0
+                    for index, row in df.iterrows():
+                        # Round the timestamp to 15-minute interval for MQTT publishing
+                        rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index))
+                        message = {
+                            "ts": int(((rounded_timestamp - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
+                            "values": {
+                                "timestamp": rounded_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                                **{col: float(row[col]) for col in row.index},
+                            },
+                        }
+                        result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
+                        result.wait_for_publish()
                         
-                        # Label only the peak frequency point
-                        plt.annotate(f'Peak Amp: {peak_amp:.3f}', 
-                                   (peak_idx, peak_freq), 
-                                   textcoords="offset points", 
-                                   xytext=(10,10), 
-                                   ha='left', 
-                                   fontsize=10, 
-                                   alpha=0.9,
-                                   bbox=dict(boxstyle="round,pad=0.3", facecolor="yellow", alpha=0.7))
-                    
-                    plt.title(f"Raw Frequency Results Over Time: {fitted_col} (Mode {mode_code})")
-                    plt.xlabel("Timestamp")
-                    plt.ylabel("Frequency (Hz)")
-                    plt.grid(True, alpha=0.3)
-                    plt.legend()
-                    plt.xticks(rotation=45)
-                    
-                    # Subplot 2: Timestamp trend-fitted frequency results over time with amplitude labels
-                    plt.subplot(2, 1, 2)
-                    plt.plot(df_freq_fitted.index, df_freq_fitted[fitted_col], "go-", linewidth=2, markersize=4, label="Timestamp Trend-Fitted Frequency Results")
-                    
-                    # Add amplitude label for peak frequency if amplitude data is available
-                    if has_amp_data:
-                        # Find the peak frequency (maximum frequency value) in this fitted dataset
-                        peak_idx = df_freq_fitted[fitted_col].idxmax()
-                        peak_freq = df_freq_fitted.loc[peak_idx, fitted_col]
-                        peak_amp = df_amp_fitted.loc[peak_idx, amp_col_fitted]
+                        if result.is_published():
+                            published_count += 1
+                            # Track the latest timestamp that was successfully published (using rounded timestamp)
+                            if latest_published_timestamp is None or rounded_timestamp > pd.to_datetime(latest_published_timestamp):
+                                latest_published_timestamp = rounded_timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                                print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
+                        else:
+                            print(f"⚠️ Failed to publish record for timestamp: {index}")
                         
-                        # Label only the peak frequency point
-                        plt.annotate(f'Peak Amp: {peak_amp:.3f}', 
-                                   (peak_idx, peak_freq), 
-                                   textcoords="offset points", 
-                                   xytext=(10,10), 
-                                   ha='left', 
-                                   fontsize=10, 
-                                   alpha=0.9,
-                                   bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgreen", alpha=0.7))
-                    
-                    plt.title(f"Timestamp Trend-Fitted Frequency Results Over Time: {fitted_col} (Mode {mode_code})")
-                    plt.xlabel("Timestamp")
-                    plt.ylabel("Frequency (Hz)")
-                    plt.grid(True, alpha=0.3)
-                    plt.legend()
-                    plt.xticks(rotation=45)
-                    
-                    plt.tight_layout()
-                    plot_path = os.path.join(plots_dir, f"timestamp_freq_with_amp_{mode_code}_{fitted_col}.png")
-                    plt.savefig(plot_path, dpi=300, bbox_inches="tight")
-                    plt.close()
-                    print(f"   📊 Timestamp frequency results with amplitude labels saved: {plot_path}")
+                    print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
+                except Exception as e:
+                    print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
+
+            # Update the latest published timestamp in control.json
+            print(f"🔄 Updating control.json with latest timestamp: {latest_published_timestamp}")
+            
+            # Update control dictionary in memory
+            if "mqtt" not in control:
+                control["mqtt"] = {}
+            control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
+            
+            # Save updated control.json
+            try:
+                with open("control.json", "w") as f:
+                    json.dump(control, f, indent=4)
+                print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp if latest_published_timestamp != None else latest_published}")
+                
+                # Verify the update by reading the file back
+                with open("control.json", "r") as f:
+                    updated_control = json.load(f)
+                    if updated_control.get("mqtt", {}).get(latest_published_key) == latest_published_timestamp:
+                        print(f"✅ Verified: timestamp saved correctly in control.json")
+                    else:
+                        print(f"⚠️ Warning: timestamp verification failed")
+                        
+            except Exception as e:
+                print(f"❌ Failed to update control.json: {e}")
+                import traceback
+                traceback.print_exc()
+
+            mqtt_client.loop_stop()
+            mqtt_client.disconnect()
+            
+        except Exception as e:
+            print(f"Error in MQTT publishing: {e}")
 
 
+# --- MAIN ENTRY POINT ---
 if __name__ == "__main__":
-    in_dir = os.environ["ACC_PROJECT_DIR"]
-
-    # Read control settings
+    # Read configuration
+    with open("fetch.json", "r") as f:
+        fetch_config = json.load(f)
+    
     with open("control.json", "r") as f:
         control = json.load(f)
-
-    control["in_dir"] = in_dir
-    control["ftp"]["host"] = os.environ.get("ACC_IP")
-    control["ftp"]["port"] = "21"
-    control["ftp"]["user"] = os.environ.get("ACC_USERNAME")
-    control["ftp"]["password"] = os.environ.get("ACC_PASSWORD")
-    control["ftp"]["directory"] = os.environ.get("ACC_FOLDER")
-
-    with open("control.json", "w") as f:
-        json.dump(control, f, indent=4)
-
-    with open("control.json", "r") as f:
-        control = json.load(f)
-
-    credentials = [
-        control["ftp"]["host"],
-        control["ftp"]["port"],
-        control["ftp"]["user"],
-        control["ftp"]["password"],
-        control["ftp"]["directory"]
-    ]
-
-    # Prepare modes to process from control.json, accepting ints or strings
+    
+    # Set up data directory from fetch config
+    data_dir = os.path.join(os.environ["ACC_PROJECT_DIR"], fetch_config["data_dir"])
+    
+    # Initialize FFT system
+    n_files = control.get("n_files", 90)  # Default: 90 files per segment
+    n_batches = control.get("n_batches", 1)  # Default: 1 batch per run
+    
+    fft = FFT(data_dir, n_files, n_batches)
+    
+    # Show tracking status
+    print("=== Tracking Status ===")
+    status = fft.get_tracking_status()
+    print(f"Data directory: {data_dir}")
+    print(f"Output directory: {status['output_directory']}")
+    print(f"Segment directory: {status['segment_directory']}")
+    print(f"Segment tracking file: {status['segment_tracking_file']}")
+    print(f"Raw CSV tracking source: {status['raw_csv_tracking_source']}")
+    print(f"Processed segments count: {status['processed_segments_count']}")
+    print(f"Latest raw CSV processed: {status['latest_raw_csv_processed']}")
+    
+    # Show tracking info if available
+    if status['raw_tracking_info'] and 'error' not in status['raw_tracking_info']:
+        print(f"Last updated: {status['raw_tracking_info'].get('last_updated', 'Unknown')}")
+        print(f"Description: {status['raw_tracking_info'].get('description', 'No description')}")
+    elif 'error' in status['raw_tracking_info']:
+        print(f"⚠️ Control.json tracking error: {status['raw_tracking_info']['error']}")
+    
+    print()
+    
+    # Show preview of what will be processed
+    print("=== Processing Preview ===")
+    fft.preview_processing()
+    
+    # Process new segments
+    print("=== Processing New Segments ===")
+    processed_segments = fft.process_new_segments()
+    
+    if not processed_segments:
+        print("No new segments to process. Exiting.")
+        exit(0)
+    
+    # Prepare modes to process from control.json
     modes_to_process_raw = control.get("mode_to_process", [])
     modes_to_process = []
     for m in modes_to_process_raw:
@@ -692,192 +1010,37 @@ if __name__ == "__main__":
             modes_to_process.append(f"{int(m):02d}")
         except Exception:
             modes_to_process.append(str(m))
-
-    fft = FFT(control["in_dir"], control["n_batches"], control["n_files"])
     
-    # Process batches based on n_batches setting
-    n_batches = control["n_batches"]
-    batch_count = 0
+    # Compute FFT for each mode
+    for mode_code in modes_to_process:
+        mode_cfg = control.get("mode", {}).get(mode_code)
+        if not mode_cfg:
+            print(f"Skipping mode {mode_code}: no config found in control.json")
+            continue
+
+        freq_min = float(mode_cfg.get("min", 0.5))
+        freq_max = float(mode_cfg.get("max", 1.0))
+
+        output_a = f"output_a_{mode_code}.csv"
+        output_f = f"output_f_{mode_code}.csv"
+
+        print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+        reprocess_all = control.get("reprocess_all", False)
+        df_raw = fft.compute_fft(
+            freq_min=freq_min,
+            freq_max=freq_max,
+            output_a=output_a,
+            output_f=output_f,
+            save_plots=control.get("save_plots", False),
+            reprocess_all=reprocess_all,
+        )
+        
+        # Apply timestamp trend fitting to the generated output files
+        if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
+            print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
+            df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
+        
+        # Publish results to MQTT
+        fft.publish_mqtt_results(control, output_a, output_f, mode_code)
     
-    print(f"Starting processing with n_batches = {n_batches}")
-    
-    while True:
-        # Fetch new files
-        print(f"\n=== Processing Batch {batch_count + 1} ===")
-        if not fft.ftp_fetch(credentials):
-            print("⚠️ Not enough files. Stopping processing.")
-            break
-        
-        # Check if any new files were found
-        if not fft.filter_filenames:
-            print("⚠️ No new files found. Stopping processing.")
-            break
-            
-        # Merge files for this batch
-        start_time, end_time = fft.merge_files(preserve_existing=True)
-        
-        # Compute FFT per selected mode using SC-specific band limits
-        for mode_code in modes_to_process:
-            mode_cfg = control.get("mode", {}).get(mode_code)
-            if not mode_cfg:
-                print(f"Skipping mode {mode_code}: no config found in control.json")
-                continue
-
-            freq_min = float(mode_cfg.get("min", 0.5))
-            freq_max = float(mode_cfg.get("max", 1.0))
-
-            output_a = f"output_a_{mode_code}.csv"
-            output_f = f"output_f_{mode_code}.csv"
-
-            print(f"\n=== Processing mode {mode_code} with SC band [{freq_min}, {freq_max}] Hz ===")
-            reprocess_all = control.get("reprocess_all", False)
-            df_raw = fft.compute_fft(
-                freq_min=freq_min,
-                freq_max=freq_max,
-                output_a=output_a,
-                output_f=output_f,
-                save_plots=control.get("save_plots", False),
-                reprocess_all=reprocess_all,
-            )
-            
-            # Apply timestamp trend fitting to the generated output files
-            if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
-                print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
-                df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
-        
-        # Increment batch counter
-        batch_count += 1
-        
-        # Check if we should stop based on n_batches setting
-        if n_batches > 0 and batch_count >= n_batches:
-            print(f"\nCompleted {batch_count} batches as requested (n_batches = {n_batches})")
-            break
-        elif n_batches <= 0:
-            print(f"Infinite mode (n_batches = {n_batches}), continuing to next batch...")
-        else:
-            print(f"Completed batch {batch_count}/{n_batches}, continuing...")
-    
-    if control["mqtt"]["enabled"]:
-        # After all batch processing is complete, publish accumulated data from CSV files to MQTT
-        print(f"\n=== Publishing accumulated data from CSV files to MQTT ===")
-            
-        # Publish to MQTT using mode-specific output files
-        try:
-            for mode_code in modes_to_process:
-                output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
-
-                # Determine client_id and token per mode
-                access_token_cfg = control["mqtt"].get("access_token")
-                if isinstance(access_token_cfg, dict):
-                    device_client_id = f"acc_fft_{mode_code}"
-                    device_token = access_token_cfg.get(device_client_id)
-                else:
-                    device_client_id = control["mqtt"].get("client_id", f"acc_fft_{mode_code}")
-                    device_token = access_token_cfg
-
-                if not device_token:
-                    print(f"No access token configured for mode {mode_code}, skipping MQTT publish")
-                    continue
-
-                # Check if CSV files exist before attempting to publish
-                files_exist = all(os.path.exists(file) for file in output_files)
-                if not files_exist:
-                    print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
-                    continue
-
-                print(f"Publishing data for mode {mode_code} from CSV files...")
-
-                mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=device_client_id)
-                mqtt_client.username_pw_set(device_token, None)
-                mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
-                mqtt_client.loop_start()
-
-                # Get latest published timestamp for this mode
-                latest_published_key = f"latest_published_{mode_code}"
-                latest_published = control.get("mqtt", {}).get(latest_published_key, None)
-                
-                latest_published_timestamp = None
-
-                for file in output_files:
-                    try:
-                        df = pd.read_csv(file)
-                        df.set_index("Timestamp", inplace=True)
-                        df.index = pd.to_datetime(df.index)
-                        
-                        # Filter data to only include records after the latest published timestamp
-                        if latest_published:
-                            latest_published_dt = pd.to_datetime(latest_published)
-                            df = df[df.index > latest_published_dt]
-                            print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
-                        else:
-                            print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
-                        
-                        if df.empty:
-                            print(f"No new data to publish from {file}")
-                            continue
-
-                        # Convert index back to string format for publishing
-                        df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
-
-                        # Columns already have _amp or _freq suffixes from the file
-                        print(f"Publishing {len(df)} new records from {file}")
-
-                        published_count = 0
-                        for index, row in df.iterrows():
-                            message = {
-                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
-                                "values": {
-                                    "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
-                                    **{col: float(row[col]) for col in row.index},
-                                },
-                            }
-                            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
-                            result.wait_for_publish()
-                            
-                            if result.is_published():
-                                published_count += 1
-                                # Track the latest timestamp that was successfully published
-                                if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
-                                    latest_published_timestamp = index
-                                    print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
-                            else:
-                                print(f"⚠️ Failed to publish record for timestamp: {index}")
-                            
-                        print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
-                    except Exception as e:
-                        print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
-
-                # Update the latest published timestamp in control.json
-                print(f"🔄 Updating control.json with latest timestamp: {latest_published_timestamp}")
-                
-                # Update control dictionary in memory
-                if "mqtt" not in control:
-                    control["mqtt"] = {}
-                control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
-                
-                # Save updated control.json
-                try:
-                    with open("control.json", "w") as f:
-                        json.dump(control, f, indent=4)
-                    print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp}")
-                    
-                    # Verify the update by reading the file back
-                    with open("control.json", "r") as f:
-                        updated_control = json.load(f)
-                        if updated_control.get("mqtt", {}).get(latest_published_key) == latest_published_timestamp:
-                            print(f"✅ Verified: timestamp saved correctly in control.json")
-                        else:
-                            print(f"⚠️ Warning: timestamp verification failed")
-                            
-                except Exception as e:
-                    print(f"❌ Failed to update control.json: {e}")
-                    import traceback
-                    traceback.print_exc()
-
-                mqtt_client.loop_stop()
-                mqtt_client.disconnect()
-                
-        except Exception as e:
-            print(f"Error in MQTT publishing: {e}")
-    else:
-        print(f"MQTT publishing is disabled")
+    print("\n=== FFT Processing Complete ===")
