@@ -211,7 +211,7 @@ class FFT:
         print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
         return True
 
-    def merge_files(self, preserve_existing=True):
+    def merge_files(self, preserve_existing=True, time_shift=None):
         segment_dir = self.in_dir + "segment"
         os.makedirs(segment_dir, exist_ok=True)
 
@@ -252,16 +252,18 @@ class FFT:
 
             if segment_data_list:  # Only process if there's data to concatenate
                 concatenated_segment = pd.concat(segment_data_list)
+                if time_shift:
+                    concatenated_segment.index = pd.to_datetime(concatenated_segment.index, format="%Y-%m-%d %H:%M:%S") + pd.Timedelta(hours=time_shift["hour"], minutes=time_shift["minute"], seconds=time_shift["second"])
 
                 # Extract timestamps from the first and last rows of the segment
                 try:
                     start_time = (
-                        concatenated_segment.index[0]
+                        concatenated_segment.index[0].strftime("%Y-%m-%d %H:%M:%S")
                         .replace(" ", "_")
                         .replace(":", "-")
                     )
                     end_time = (
-                        concatenated_segment.index[-1]
+                        concatenated_segment.index[-1].strftime("%Y-%m-%d %H:%M:%S")
                         .replace(" ", "_")
                         .replace(":", "-")
                     )
@@ -448,14 +450,13 @@ class FFT:
                 # Only apply frequency filtering to specific columns
                 if "SC" in column or "SK" in column or "HL_var_1" in column or "HL_var_2" in column:
                     mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
-                    filtered_freq = freq_no_dc[mask]
-                    filtered_amplitudes = amplitudes_no_dc[mask]
-                    print(f"   🔍 Mode filtering for {column}: {freq_min}-{freq_max} Hz, found {len(filtered_freq)} frequencies")
+                    print(f"   🔍 Mode filtering for {column}: {freq_min}-{freq_max} Hz, found {len(mask)} frequencies")
                 else:
                     # For other columns, find native peak frequency (already DC-free)
-                    filtered_freq = freq_no_dc
-                    filtered_amplitudes = amplitudes_no_dc
-                    print(f"   🔍 No mode filtering for {column}: using full spectrum ({len(filtered_freq)} frequencies)")
+                    mask = (freq_no_dc >= 0.0) & (freq_no_dc <= 5.0)
+                    print(f"   🔍 Mode filtering for {column}: {0.0}-{5.0} Hz, found {len(mask)} frequencies")
+                filtered_freq = freq_no_dc[mask]
+                filtered_amplitudes = amplitudes_no_dc[mask]
 
                 # Find the maximum amplitude and its corresponding frequency in the filtered range
                 if len(filtered_amplitudes) > 0:
@@ -521,8 +522,9 @@ class FFT:
                                    bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgreen", alpha=0.8))
                     else:
                         # For non-SC/SK/HL_var columns, show the entire spectrum more prominently
-                        plt.plot(freq_no_dc, amplitudes_no_dc, "b-", linewidth=2, alpha=0.8, label="Full Spectrum")
-                        plt.scatter(freq_no_dc, amplitudes_no_dc, c="blue", s=20, alpha=0.6)
+                        mask = (freq_no_dc >= 0.0) & (freq_no_dc <= 5.0)
+                        plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=2, alpha=0.8, label="Full Spectrum")
+                        plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=20, alpha=0.6)
                     
                     # Mark the overall segment peak (might be outside filter range)
                     plt.axvline(x=overall_peak_freq, color='red', linestyle='-', linewidth=2, 
@@ -558,7 +560,7 @@ class FFT:
         df.index = (pd.to_datetime(
             df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
             format="%Y-%m-%d %H-%M-%S",
-        ) + timedelta(hours=7, minutes=15, seconds=0))
+        ) + timedelta(hours=7, minutes=0, seconds=0))
         
         # Apply timestamp rounding to 15-minute intervals
         df.index = df.index.map(self.round_to_15min)
@@ -831,7 +833,7 @@ if __name__ == "__main__":
             break
             
         # Merge files for this batch
-        start_time, end_time = fft.merge_files(preserve_existing=True)
+        start_time, end_time = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"])
         
         # Compute FFT per selected mode using SC-specific band limits
         for mode_code in modes_to_process:
@@ -1002,7 +1004,7 @@ if __name__ == "__main__":
                         published_count = 0
                         for index, row in df_to_publish.iterrows():
                             message = {
-                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=15, seconds=0)).timestamp()) * 1000),
+                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=30, seconds=0)).timestamp()) * 1000),
                                 "values": {
                                     "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
                                     **{col: float(row[col]) for col in row.index},
@@ -1015,7 +1017,8 @@ if __name__ == "__main__":
                                 published_count += 1
                                 # Track the latest timestamp that was successfully published
                                 if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
-                                    latest_published_timestamp = index
+                                    latest_published_timestamp = pd.to_datetime(index)
+                                    latest_published_timestamp = latest_published_timestamp.strftime("%Y-%m-%d %H:%M:%S")
                                     print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
                             else:
                                 print(f"⚠️ Failed to publish record for timestamp: {index}")
