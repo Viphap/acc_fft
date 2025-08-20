@@ -20,6 +20,88 @@ class FFT:
         self.n_files = n_files
         os.makedirs(in_dir + "data", exist_ok=True)
         self.filter_filenames = []
+        
+        # Note: This class now includes continuous interval checking to ensure
+        # that only files with continuous 10-second intervals are processed,
+        # preventing broken/discrete data from being included in the analysis.
+
+    def check_continuous_intervals(self, files, expected_interval_seconds=10):
+        """
+        Check if files have continuous time intervals and return only continuous chunks.
+        
+        Args:
+            files: List of filenames to check
+            expected_interval_seconds: Expected interval between files in seconds (default: 10)
+            
+        Returns:
+            List of continuous file chunks, where each chunk is a list of files with continuous timestamps
+        """
+        if not files:
+            return []
+        
+        # Extract timestamps and sort files
+        file_timestamps = []
+        for file in files:
+            try:
+                timestamp = self.extract_timestamp_for_sorting(file)
+                file_timestamps.append((file, timestamp))
+            except Exception as e:
+                print(f"   ⚠️ Could not extract timestamp from {file}: {e}")
+                continue
+        
+        # Sort by timestamp
+        file_timestamps.sort(key=lambda x: x[1])
+        
+        continuous_chunks = []
+        current_chunk = []
+        
+        for i, (file, timestamp) in enumerate(file_timestamps):
+            if not current_chunk:
+                # Start new chunk
+                current_chunk = [file]
+            else:
+                # Check if this file is continuous with the previous one
+                prev_timestamp = file_timestamps[i-1][1]
+                time_diff = (timestamp - prev_timestamp).total_seconds()
+                
+                # Allow for small tolerance (1 second) in case of minor timing variations
+                if abs(time_diff - expected_interval_seconds) <= 1:
+                    # Continuous - add to current chunk
+                    current_chunk.append(file)
+                else:
+                    # Not continuous - save current chunk and start new one
+                    if len(current_chunk) >= 2:  # Only keep chunks with at least 2 files
+                        continuous_chunks.append(current_chunk)
+                        # Calculate time span for this chunk
+                        chunk_start = file_timestamps[i-len(current_chunk)][1]
+                        chunk_end = file_timestamps[i-1][1]
+                        chunk_duration = (chunk_end - chunk_start).total_seconds()
+                        print(f"   📊 Found continuous chunk: {len(current_chunk)} files, "
+                              f"span: {chunk_start.strftime('%H:%M:%S')} to {chunk_end.strftime('%H:%M:%S')} "
+                              f"({chunk_duration:.0f}s)")
+                    current_chunk = [file]
+        
+        # Don't forget the last chunk
+        if len(current_chunk) >= 2:
+            continuous_chunks.append(current_chunk)
+            # Calculate time span for the last chunk
+            chunk_start = file_timestamps[len(file_timestamps)-len(current_chunk)][1]
+            chunk_end = file_timestamps[-1][1]
+            chunk_duration = (chunk_end - chunk_start).total_seconds()
+            print(f"   📊 Found continuous chunk: {len(current_chunk)} files, "
+                  f"span: {chunk_start.strftime('%H:%M:%S')} to {chunk_end.strftime('%H:%M:%S')} "
+                  f"({chunk_duration:.0f}s)")
+        
+        # Print summary of all chunks
+        if continuous_chunks:
+            total_files = sum(len(chunk) for chunk in continuous_chunks)
+            print(f"   📋 Summary: Found {len(continuous_chunks)} continuous chunks with {total_files} total files")
+            for i, chunk in enumerate(continuous_chunks):
+                print(f"      Chunk {i+1}: {len(chunk)} files")
+        else:
+            print(f"   ⚠️ No continuous chunks found")
+        
+        return continuous_chunks
 
     def file_check(self):
         path = self.in_dir + "tracking.txt"
@@ -37,7 +119,33 @@ class FFT:
             # If tracking file is empty, process all files (first run - fetch everything)
             if not latest_merged_files:
                 print(f"   🔄 Tracking file is empty - processing all {len(self.files)} files (first run)")
-                self.filter_filenames = [self.in_dir + "data/" + f for f in self.files]
+                all_files = [self.in_dir + "data/" + f for f in self.files]
+                
+                # Check for continuous intervals
+                print(f"   🔍 Checking for continuous time intervals in {len(all_files)} files...")
+                continuous_chunks = self.check_continuous_intervals(self.files)
+                
+                if continuous_chunks:
+                    # Use the largest continuous chunk
+                    largest_chunk = max(continuous_chunks, key=len)
+                    self.filter_filenames = [self.in_dir + "data/" + f for f in largest_chunk]
+                    
+                    # Calculate time span for the selected chunk
+                    chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
+                    chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
+                    chunk_duration = (chunk_end - chunk_start).total_seconds()
+                    print(f"   ✅ Selected largest continuous chunk: {len(self.filter_filenames)} files")
+                    print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                    print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                    
+                    # Check if we have enough files for processing
+                    if len(self.filter_filenames) < self.n_files:
+                        print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files found, need {self.n_files}")
+                        if self.file_batches is not None:
+                            print(f"   ⚠️ This may result in incomplete processing")
+                else:
+                    print(f"   ⚠️ No continuous chunks found, processing all files")
+                    self.filter_filenames = all_files
             else:
                 print(f"   📅 Last processed file: {latest_merged_files}")
                 
@@ -60,14 +168,41 @@ class FFT:
                     print(f"   ⚠️ Latest file {latest_merged_files} not found in current file list, processing all files")
                     newer_files = [self.in_dir + "data/" + f for f in self.files]
                 
-                # If file_batches is None, fetch all newer files (infinite batch)
-                if self.file_batches is None:
-                    self.filter_filenames = newer_files
-                    print(f"   ♾️ Infinite mode: will process all {len(newer_files)} newer files")
+                # Check for continuous intervals in newer files
+                print(f"   🔍 Checking for continuous time intervals in {len(newer_files)} newer files...")
+                newer_files_basenames = [os.path.basename(f) for f in newer_files]
+                continuous_chunks = self.check_continuous_intervals(newer_files_basenames)
+                
+                if continuous_chunks:
+                    # Use the largest continuous chunk
+                    largest_chunk = max(continuous_chunks, key=len)
+                    continuous_files = [self.in_dir + "data/" + f for f in largest_chunk]
+                    
+                    # Calculate time span for the selected chunk
+                    chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
+                    chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
+                    chunk_duration = (chunk_end - chunk_start).total_seconds()
+                    
+                    # If file_batches is None, fetch all continuous files (infinite batch)
+                    if self.file_batches is None:
+                        self.filter_filenames = continuous_files
+                        print(f"   ♾️ Infinite mode: will process all {len(continuous_files)} continuous files")
+                        print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                        print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                    else:
+                        # Fetch exactly n_files for processing, but only from continuous chunk
+                        self.filter_filenames = continuous_files[: self.n_files]
+                        print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files from continuous chunk (limit: {self.n_files})")
+                        print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                        print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                        
+                        # Check if we have enough files
+                        if len(self.filter_filenames) < self.n_files:
+                            print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
+                            print(f"   ⚠️ This may result in incomplete processing")
                 else:
-                    # Fetch exactly n_files for processing
-                    self.filter_filenames = newer_files[: self.n_files]
-                    print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files (limit: {self.n_files})")
+                    print(f"   ⚠️ No continuous chunks found in newer files")
+                    self.filter_filenames = []
         
         print(f"   ✅ Selected {len(self.filter_filenames)} files for processing")
 
@@ -249,8 +384,32 @@ class FFT:
                         self.filter_filenames.extend([self.in_dir + "data/" + f for f in parent_files])
                         print(f"   📋 Total files available: {len(self.filter_filenames)} (current: {len(current_files)}, parent: {len(parent_files)})")
                         
-                        # Re-run file_check with the expanded file list
-                        # self.file_check()
+                        # Re-check continuity for the combined file list
+                        print(f"   🔍 Re-checking continuity for combined file list...")
+                        combined_filenames = [os.path.basename(f) for f in self.filter_filenames]
+                        continuous_chunks = self.check_continuous_intervals(combined_filenames)
+                        
+                        if continuous_chunks:
+                            # Use the largest continuous chunk from the combined list
+                            largest_chunk = max(continuous_chunks, key=len)
+                            self.filter_filenames = [self.in_dir + "data/" + f for f in largest_chunk]
+                            
+                            # Calculate time span for the selected chunk
+                            chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
+                            chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
+                            chunk_duration = (chunk_end - chunk_start).total_seconds()
+                            
+                            print(f"   ✅ Selected largest continuous chunk from combined list: {len(self.filter_filenames)} files")
+                            print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                            print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                            
+                            # Check if we have enough files
+                            if len(self.filter_filenames) < self.n_files:
+                                print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
+                                print(f"   ⚠️ This may result in incomplete processing")
+                        else:
+                            print(f"   ⚠️ No continuous chunks found in combined file list")
+                            self.filter_filenames = []
                 
             except Exception as e:
                 print(f"   ⚠️ Error accessing parent directory: {e}")
@@ -260,9 +419,37 @@ class FFT:
                 except:
                     pass
 
-        # Download filtered files only if we have exactly n_files
-        if len(self.filter_filenames) == self.n_files:
-            print(f"⬇️ Downloading {len(self.filter_filenames)} files...")
+        # Final continuity check before downloading
+        if len(self.filter_filenames) > 0:
+            print(f"🔍 Final continuity check before downloading...")
+            final_filenames = [os.path.basename(f) for f in self.filter_filenames]
+            final_continuous_chunks = self.check_continuous_intervals(final_filenames)
+            
+            if final_continuous_chunks:
+                # Use the largest continuous chunk for final download
+                largest_final_chunk = max(final_continuous_chunks, key=len)
+                self.filter_filenames = [self.in_dir + "data/" + f for f in largest_final_chunk]
+                
+                # Calculate time span for the final selected chunk
+                final_chunk_start = self.extract_timestamp_for_sorting(largest_final_chunk[0])
+                final_chunk_end = self.extract_timestamp_for_sorting(largest_final_chunk[-1])
+                final_chunk_duration = (final_chunk_end - final_chunk_start).total_seconds()
+                
+                print(f"✅ Final selection: {len(self.filter_filenames)} continuous files for download")
+                print(f"   Time span: {final_chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {final_chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                print(f"   Duration: {final_chunk_duration:.0f} seconds ({final_chunk_duration/60:.1f} minutes)")
+                
+                # Check if we have enough files for optimal processing
+                if len(self.filter_filenames) < self.n_files:
+                    print(f"⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
+                    print(f"   This may result in incomplete 15-minute interval processing")
+            else:
+                print(f"⚠️ No continuous chunks found in final check - no files to download")
+                self.filter_filenames = []
+        
+        # Download filtered files if we have at least some continuous files
+        if len(self.filter_filenames) > 0:
+            print(f"⬇️ Downloading {len(self.filter_filenames)} continuous files...")
             for i, filename in enumerate(self.filter_filenames, 1):
                 remote_filename = os.path.split(filename)[-1]
                 print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
@@ -279,7 +466,7 @@ class FFT:
                 with open(filename, "wb") as f:
                     ftp.retrbinary(f"RETR {remote_filename}", f.write)
             
-            # Update tracking file with the last processed file (only when we have exactly n_files)
+            # Update tracking file with the last processed file
             last_file = os.path.split(self.filter_filenames[-1])[-1]
             print(f"📝 Updating tracking file with: {last_file}")
             with open(self.in_dir + "/tracking.txt", "w") as f:
@@ -287,11 +474,17 @@ class FFT:
                 f.close()
             
             ftp.quit()
-            print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
+            print(f"✅ Downloaded {len(self.filter_filenames)} continuous file(s) to 'data/' folder.")
+            
+            # Check if we have enough files for optimal processing
+            if len(self.filter_filenames) < self.n_files:
+                print(f"⚠️ Warning: Downloaded {len(self.filter_filenames)} files, which is less than the requested {self.n_files}")
+                print(f"   This may result in incomplete 15-minute interval processing")
+            
             return True
         else:
-            print(f"⏭️ Not enough files to download. Found {len(self.filter_filenames)} files, need {self.n_files}")
-            print(f"   📝 Tracking file remains unchanged (not enough files to process)")
+            print(f"⏭️ No continuous files found to download.")
+            print(f"   📝 Tracking file remains unchanged (no continuous data available)")
             ftp.quit()
             return False
 
@@ -907,12 +1100,12 @@ if __name__ == "__main__":
         # Fetch new files
         print(f"\n=== Processing Batch {batch_count + 1} ===")
         if not fft.ftp_fetch(credentials):
-            print("⚠️ Not enough files. Stopping processing.")
+            print("⚠️ No continuous files found. Stopping processing.")
             break
         
         # Check if any new files were found
         if not fft.filter_filenames:
-            print("⚠️ No new files found. Stopping processing.")
+            print("⚠️ No continuous files found. Stopping processing.")
             break
             
         # Merge files for this batch
