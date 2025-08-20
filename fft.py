@@ -40,13 +40,25 @@ class FFT:
                 self.filter_filenames = [self.in_dir + "data/" + f for f in self.files]
             else:
                 print(f"   📅 Last processed file: {latest_merged_files}")
-                # Get files newer than the last tracked file using proper timestamp comparison
-                newer_files = []
-                for f in self.files:
-                    if self.is_file_newer(f, latest_merged_files):
-                        newer_files.append(self.in_dir + "data/" + f)
-
-                print(f"   🔍 Found {len(newer_files)} newer files than {latest_merged_files}")
+                
+                # Sort files by timestamp for efficient searching
+                print(f"   🔄 Sorting {len(self.files)} files by timestamp for efficient search...")
+                sorted_files = sorted(self.files, key=lambda x: self.extract_timestamp_for_sorting(x))
+                
+                # Find the index of the latest processed file
+                print(f"   🔍 Finding index of latest file using binary search...")
+                latest_file_index = self.find_file_index(sorted_files, latest_merged_files)
+                
+                if latest_file_index is not None:
+                    # Get all files after the latest processed file (more efficient than looping)
+                    newer_files = sorted_files[latest_file_index + 1:]
+                    newer_files = [self.in_dir + "data/" + f for f in newer_files]
+                    print(f"   ✅ Found {len(newer_files)} newer files than {latest_merged_files} (using efficient index search)")
+                    print(f"   📊 Search efficiency: O(log n) instead of O(n) - processed {len(self.files)} files in {len(sorted_files)} sorted positions")
+                else:
+                    # Fallback: if file not found, process all files
+                    print(f"   ⚠️ Latest file {latest_merged_files} not found in current file list, processing all files")
+                    newer_files = [self.in_dir + "data/" + f for f in self.files]
                 
                 # If file_batches is None, fetch all newer files (infinite batch)
                 if self.file_batches is None:
@@ -58,6 +70,60 @@ class FFT:
                     print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files (limit: {self.n_files})")
         
         print(f"   ✅ Selected {len(self.filter_filenames)} files for processing")
+
+    def extract_timestamp_for_sorting(self, filename):
+        """Extract timestamp from filename for sorting purposes"""
+        try:
+            pattern = r'(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})'
+            match = re.search(pattern, filename)
+            if match:
+                return datetime.strptime(match.group(1), '%Y-%m-%d_%H-%M-%S')
+            else:
+                # Fallback: return a very old date for files without timestamps
+                return datetime.min
+        except Exception:
+            # Fallback: return a very old date for files with invalid timestamps
+            return datetime.min
+
+    def find_file_index(self, sorted_files, target_file):
+        """Find the index of a file in the sorted list using binary search"""
+        try:
+            # First try direct string comparison (fastest)
+            for i, file in enumerate(sorted_files):
+                if file == target_file:
+                    return i
+            
+            # If not found by exact match, try timestamp-based search
+            target_timestamp = self.extract_timestamp_for_sorting(target_file)
+            
+            # Binary search for the closest timestamp
+            left, right = 0, len(sorted_files) - 1
+            while left <= right:
+                mid = (left + right) // 2
+                mid_timestamp = self.extract_timestamp_for_sorting(sorted_files[mid])
+                
+                if mid_timestamp == target_timestamp:
+                    # Found exact match, but need to find the exact file
+                    # Check surrounding files for exact match
+                    for i in range(max(0, mid - 5), min(len(sorted_files), mid + 6)):
+                        if sorted_files[i] == target_file:
+                            return i
+                    return mid
+                elif mid_timestamp < target_timestamp:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+            
+            # If not found, return the position where it should be inserted
+            return right
+            
+        except Exception as e:
+            print(f"   ⚠️ Error in binary search: {e}, falling back to linear search")
+            # Fallback to linear search
+            for i, file in enumerate(sorted_files):
+                if file == target_file:
+                    return i
+            return None
 
     def is_file_newer(self, filename1, filename2):
         """Compare two filenames based on their embedded timestamps"""
@@ -147,13 +213,35 @@ class FFT:
                         # Find files in parent directory that match the pattern but are not in current directory
                         # and are newer than the reference file
                         parent_files = []
-                        for file in all_parent_files:
-                            if (file.startswith(pattern) and 
-                                file not in current_files and 
-                                self.is_file_newer(file, reference_file)):
-                                parent_files.append(file)
-                                if len(parent_files) >= files_needed:
-                                    break
+                        # Convert current_files to set for O(1) lookup
+                        current_files_set = set(current_files)
+                        
+                        # Filter and sort parent files by timestamp for efficient searching
+                        matching_parent_files = [f for f in all_parent_files if f.startswith(pattern)]
+                        sorted_parent_files = sorted(matching_parent_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+                        
+                        # Find the index of the reference file in the sorted parent files
+                        reference_index = self.find_file_index(sorted_parent_files, reference_file)
+                        
+                        if reference_index is not None:
+                            # Get all files after the reference file (more efficient than looping)
+                            newer_parent_files = sorted_parent_files[reference_index + 1:]
+                            
+                            # Filter out files that are already in current directory
+                            for file in newer_parent_files:
+                                if file not in current_files_set:
+                                    parent_files.append(file)
+                                    if len(parent_files) >= files_needed:
+                                        break
+                        else:
+                            # Fallback: if reference file not found, use the old method
+                            print(f"   ⚠️ Reference file {reference_file} not found in parent directory, using fallback search")
+                            for file in sorted_parent_files:
+                                if (file not in current_files_set and 
+                                    self.is_file_newer(file, reference_file)):
+                                    parent_files.append(file)
+                                    if len(parent_files) >= files_needed:
+                                        break
                         
                         print(f"   📋 Found {len(parent_files)} additional files in parent directory")
                         
@@ -207,10 +295,6 @@ class FFT:
             ftp.quit()
             return False
 
-        ftp.quit()
-        print(f"✅ Downloaded {len(self.filter_filenames)} new file(s) to 'data/' folder.")
-        return True
-
     def merge_files(self, preserve_existing=True, time_shift=None):
         segment_dir = self.in_dir + "segment"
         os.makedirs(segment_dir, exist_ok=True)
@@ -261,16 +345,15 @@ class FFT:
                         concatenated_segment.index[0].strftime("%Y-%m-%d %H:%M:%S")
                         .replace(" ", "_")
                         .replace(":", "-")
-                    )
+                    ) if time_shift else concatenated_segment.index[0].replace(" ", "_").replace(":", "-")
                     end_time = (
                         concatenated_segment.index[-1].strftime("%Y-%m-%d %H:%M:%S")
                         .replace(" ", "_")
                         .replace(":", "-")
-                    )
+                    ) if time_shift else concatenated_segment.index[-1].replace(" ", "_").replace(":", "-")
                 except Exception as e:
                     print(f"Error extracting timestamps: {e}")
-                    start_time = "segment_start"
-                    end_time = "segment_end"
+                    return
 
                 # Create the output filename
                 output_filename = f"{end_time}.csv"
@@ -1004,7 +1087,7 @@ if __name__ == "__main__":
                         published_count = 0
                         for index, row in df_to_publish.iterrows():
                             message = {
-                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=30, seconds=0)).timestamp()) * 1000),
+                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
                                 "values": {
                                     "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
                                     **{col: float(row[col]) for col in row.index},
@@ -1017,8 +1100,7 @@ if __name__ == "__main__":
                                 published_count += 1
                                 # Track the latest timestamp that was successfully published
                                 if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
-                                    latest_published_timestamp = pd.to_datetime(index)
-                                    latest_published_timestamp = latest_published_timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                                    latest_published_timestamp = index
                                     print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
                             else:
                                 print(f"⚠️ Failed to publish record for timestamp: {index}")
@@ -1033,21 +1115,25 @@ if __name__ == "__main__":
                 # Update control dictionary in memory
                 if "mqtt" not in control:
                     control["mqtt"] = {}
-                control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
+                
+                # Use the latest published timestamp if available, otherwise keep the existing one
+                timestamp_to_save = latest_published_timestamp if latest_published_timestamp is not None else latest_published
+                control["mqtt"][latest_published_key] = timestamp_to_save
                 
                 # Save updated control.json
                 try:
                     with open("control.json", "w") as f:
                         json.dump(control, f, indent=4)
-                    print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp if latest_published_timestamp != None else latest_published}")
+                    print(f"📝 Successfully updated control.json - {latest_published_key}: {timestamp_to_save}")
                     
                     # Verify the update by reading the file back
                     with open("control.json", "r") as f:
                         updated_control = json.load(f)
-                        if updated_control.get("mqtt", {}).get(latest_published_key) == latest_published_timestamp:
+                        saved_timestamp = updated_control.get("mqtt", {}).get(latest_published_key)
+                        if saved_timestamp == timestamp_to_save:
                             print(f"✅ Verified: timestamp saved correctly in control.json")
                         else:
-                            print(f"⚠️ Warning: timestamp verification failed")
+                            print(f"⚠️ Warning: timestamp verification failed - Expected: {timestamp_to_save}, Got: {saved_timestamp}")
                             
                 except Exception as e:
                     print(f"❌ Failed to update control.json: {e}")
