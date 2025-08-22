@@ -570,6 +570,58 @@ class FFT:
 
         return y_cleaned if return_cleaned else (trend, correlation, outliers)
 
+    def _append_segment_results_to_csv(self, segment_freq_data, segment_amp_data, timestamp, output_f, output_a):
+        """Append a single segment's FFT results to the output CSV files immediately."""
+        try:
+            # Append frequency data
+            if segment_freq_data:
+                # Create a single-row DataFrame for this segment
+                freq_row = pd.DataFrame([segment_freq_data], index=[timestamp])
+                freq_row.index.name = "Timestamp"
+                
+                if os.path.exists(output_f):
+                    # Read existing and append
+                    existing_df = pd.read_csv(output_f, index_col=0)
+                    existing_df.index = pd.to_datetime(existing_df.index)
+                    combined_df = pd.concat([existing_df, freq_row], axis=0)
+                    # Remove duplicates and sort
+                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                    combined_df = combined_df.sort_index()
+                else:
+                    combined_df = freq_row
+                
+                # Save with formatted timestamp
+                df_to_save = combined_df.copy()
+                df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
+                df_to_save.to_csv(output_f)
+                print(f"   💾 Appended frequency data to {output_f}")
+            
+            # Append amplitude data
+            if segment_amp_data:
+                # Create a single-row DataFrame for this segment
+                amp_row = pd.DataFrame([segment_amp_data], index=[timestamp])
+                amp_row.index.name = "Timestamp"
+                
+                if os.path.exists(output_a):
+                    # Read existing and append
+                    existing_df = pd.read_csv(output_a, index_col=0)
+                    existing_df.index = pd.to_datetime(existing_df.index)
+                    combined_df = pd.concat([existing_df, amp_row], axis=0)
+                    # Remove duplicates and sort
+                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                    combined_df = combined_df.sort_index()
+                else:
+                    combined_df = amp_row
+                
+                # Save with formatted timestamp
+                df_to_save = combined_df.copy()
+                df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
+                df_to_save.to_csv(output_a)
+                print(f"   💾 Appended amplitude data to {output_a}")
+                
+        except Exception as e:
+            print(f"   ❌ Error appending segment results to CSV: {e}")
+
     def compute_fft(
         self,
         sampling_rate=100,
@@ -623,52 +675,64 @@ class FFT:
                 files_to_process = [all_csv_files[-1]]
                 print(f"Processing only the latest segment file: {files_to_process[0]}")
 
-        # Initialize a dictionary to store the results
-        fft_results = {}
-
+        # Process each CSV file and append results immediately
         print(f"Processing {len(files_to_process)} segment file(s) for FFT analysis...")
-
-        # Process each CSV file
+        
         for filename in files_to_process:
             file_path = os.path.join(self.segment_dir, filename)
-
             print(f"Processing file: {filename}")
-
+            
             try:
                 data = pd.read_csv(file_path)
             except Exception as e:
                 print(f"❌ Failed to read {filename}: {e}")
                 continue
-
+            
             # Set the first column as index (timestamp)
             if data.shape[1] < 2:
                 print(f"⚠️ File {filename} has too few columns, skipping.")
-                fft_results[filename] = {}
                 continue
-
+            
             # Set the first column as index
             data.set_index(data.columns[0], inplace=True)
-
-            # Store results per file
-            fft_results[filename] = {}
+            
+            # Extract timestamp from filename for indexing
+            timestamp_str = filename.replace(".csv", "")
+            try:
+                # Parse the timestamp from segment filename (new format: YYYY-MM-DD_HH-MM-SS)
+                timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S")
+                # Round to 15-minute interval
+                timestamp = self._round_timestamp_to_15min(timestamp)
+            except:
+                # Fallback to old format if new format fails
+                try:
+                    start_time_str = timestamp_str.split("_")[0:2]  # YYYYMMDD_HHMMSS
+                    timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S")
+                    timestamp = self._round_timestamp_to_15min(timestamp)
+                except:
+                    timestamp = datetime.now()  # Final fallback
+            
+            # Process each column and collect results for this segment
             valid_column_count = 0
-
+            segment_freq_data = {}
+            segment_amp_data = {}
+            
             for column in data.columns:
                 numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
-
+                
                 if len(numeric_signal) == 0:
                     print(f"   ⛔ Skipping column '{column}' (no valid numeric data).")
                     continue
-
+                
                 signal = numeric_signal.values
                 detrended_signal = signal - np.mean(signal)
-
+                
                 n = len(detrended_signal)
                 fft_result = np.fft.fft(detrended_signal)
                 freq = np.fft.fftfreq(n, d=1 / sampling_rate)[: n // 2]
-
+                
                 amplitudes = np.abs(fft_result)[: n // 2] / n
-
+                
                 # Skip DC component (0 Hz) for all columns
                 freq_no_dc = freq[1:]  # Skip DC component (0 Hz)
                 amplitudes_no_dc = amplitudes[1:]  # Skip DC component
@@ -685,7 +749,7 @@ class FFT:
                     filtered_freq = freq_no_dc
                     filtered_amplitudes = amplitudes_no_dc
                     print(f"   🔍 No mode filtering for {column}: using full spectrum ({len(filtered_freq)} frequencies)")
-
+                
                 # Find the maximum amplitude and its corresponding frequency in the filtered range
                 if len(filtered_amplitudes) > 0:
                     max_amplitude_idx = np.argmax(filtered_amplitudes)
@@ -696,17 +760,17 @@ class FFT:
                     print(f"   ⚠️ No valid frequencies found for {column} in range {freq_min}-{freq_max} Hz")
                     max_frequency = 0
                     max_amplitude = 0
-
-                fft_results[filename][column + "_freq"] = max_frequency
-                fft_results[filename][column + "_amp"] = max_amplitude
+                
+                segment_freq_data[column + "_freq"] = max_frequency
+                segment_amp_data[column + "_amp"] = max_amplitude
                 valid_column_count += 1
-
+                
                 # Create and save frequency vs amplitude plot if requested
                 if save_plots:
                     # Create plots directory if it doesn't exist (in output directory)
                     plots_dir = os.path.join(self.output_dir, "plots")
                     os.makedirs(plots_dir, exist_ok=True)
-
+                    
                     # Create plot filename (remove .csv extension and clean up)
                     plot_filename = (
                         filename.replace(".csv", "").replace(" ", "_").replace(":", "-")
@@ -714,7 +778,7 @@ class FFT:
                     plot_path = os.path.join(
                         plots_dir, f"freq_amp_{plot_filename}_{column}.png"
                     )
-
+                    
                     # Create frequency vs amplitude plot showing filtered range and peaks
                     plt.figure(figsize=(12, 8))
                     
@@ -755,104 +819,15 @@ class FFT:
                     plt.savefig(plot_path, dpi=300, bbox_inches="tight")
                     plt.close()
                     print(f"   📊 Saved plot: {plot_path}")
-
+            
             print(f"✅ Processed {valid_column_count} valid columns from {filename}")
-
-        # Convert results to DataFrame and save to CSV files
-        print(f"📊 Converting {len(fft_results)} FFT results to CSV files...")
-        if fft_results:
-            # Create DataFrames for frequencies and amplitudes
-            freq_data = {}
-            amp_data = {}
-
-            for filename, results in fft_results.items():
-                print(f"   📄 Processing results from {filename}: {len(results)} columns")
-                # Extract timestamp from filename for indexing
-                timestamp_str = filename.replace(".csv", "")
-                try:
-                    # Parse the timestamp from segment filename (new format: YYYY-MM-DD_HH-MM-SS)
-                    timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S")
-                    # Round to 15-minute interval
-                    timestamp = self._round_timestamp_to_15min(timestamp)
-                except:
-                    # Fallback to old format if new format fails
-                    try:
-                        start_time_str = timestamp_str.split("_")[0:2]  # YYYYMMDD_HHMMSS
-                        timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S")
-                        timestamp = self._round_timestamp_to_15min(timestamp)
-                    except:
-                        timestamp = datetime.now()  # Final fallback
-
-                for key, value in results.items():
-                    if key.endswith("_freq"):
-                        column_name = key.replace("_freq", "")
-                        if column_name not in freq_data:
-                            freq_data[column_name] = {}
-                        freq_data[column_name][timestamp] = value
-                        print(f"      📈 Added frequency data for {column_name}: {value:.6f} Hz at {timestamp}")
-                    elif key.endswith("_amp"):
-                        column_name = key.replace("_amp", "")
-                        if column_name not in amp_data:
-                            amp_data[column_name] = {}
-                        amp_data[column_name][timestamp] = value
-                        print(f"      📊 Added amplitude data for {column_name}: {value:.6f} at {timestamp}")
-
-            # Create and save frequency DataFrame
-            print(f"📊 Frequency data summary: {len(freq_data)} columns")
-            if freq_data:
-                # Keep DateTimeIndex during combination; format only when saving
-                df_freq = pd.DataFrame(freq_data)
-                df_freq.index.name = "Timestamp"
-                
-                try:
-                    if os.path.exists(output_f):
-                        existing_df = pd.read_csv(output_f, index_col=0)
-                        existing_df.index = pd.to_datetime(existing_df.index)
-                        combined_df = pd.concat([existing_df, df_freq], axis=0)
-                    else:
-                        combined_df = df_freq
-                    # De-duplicate by index (timestamp), keep the latest
-                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
-                    # Sort by time
-                    combined_df = combined_df.sort_index()
-                    # Format timestamp index to string for CSV
-                    df_to_save = combined_df.copy()
-                    df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
-                    df_to_save.to_csv(output_f)
-                    print(f"✅ Saved frequency data (append mode) to {output_f}")
-                except Exception as e:
-                    print(f"❌ Failed to save frequency data: {e}")
-
-            # Create and save amplitude DataFrame
-            print(f"📊 Amplitude data summary: {len(amp_data)} columns")
-            if amp_data:
-                # Keep DateTimeIndex during combination; format only when saving
-                df_amp = pd.DataFrame(amp_data)
-                df_amp.index.name = "Timestamp"
-                
-                try:
-                    if os.path.exists(output_a):
-                        existing_df = pd.read_csv(output_a, index_col=0)
-                        existing_df.index = pd.to_datetime(existing_df.index)
-                        combined_df = pd.concat([existing_df, df_amp], axis=0)
-                    else:
-                        combined_df = df_amp
-                    # De-duplicate by index (timestamp), keep the latest
-                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
-                    # Sort by time
-                    combined_df = combined_df.sort_index()
-                    # Format timestamp index to string for CSV
-                    df_to_save = combined_df.copy()
-                    df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
-                    df_to_save.to_csv(output_a)
-                    print(f"✅ Saved amplitude data (append mode) to {output_a}")
-                except Exception as e:
-                    print(f"❌ Failed to save amplitude data: {e}")
-
-            return df_amp if amp_data else None
-        else:
-            print("❌ No valid FFT results to save")
-            return None
+            
+            # Immediately append this segment's results to the output CSVs
+            if segment_freq_data or segment_amp_data:
+                self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
+        
+        # Return summary of what was processed
+        return True
 
     def apply_timestamp_trend_fitting(self, output_a, output_f):
         """
