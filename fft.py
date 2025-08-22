@@ -772,56 +772,54 @@ class FFT:
             # Create and save frequency DataFrame
             print(f"📊 Frequency data summary: {len(freq_data)} columns")
             if freq_data:
+                # Keep DateTimeIndex during combination; format only when saving
                 df_freq = pd.DataFrame(freq_data)
                 df_freq.index.name = "Timestamp"
-                # Format timestamp index to full datetime format
-                df_freq.index = df_freq.index.strftime('%Y-%m-%d %H:%M:%S')
                 
-                # Append to existing file if it exists and reprocess_all is False
-                if not reprocess_all and os.path.exists(output_f):
-                    try:
+                try:
+                    if os.path.exists(output_f):
                         existing_df = pd.read_csv(output_f, index_col=0)
                         existing_df.index = pd.to_datetime(existing_df.index)
-                        # Combine existing and new data, avoiding duplicates
                         combined_df = pd.concat([existing_df, df_freq], axis=0)
-                        # Remove duplicates based on index (timestamp)
-                        combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
-                        combined_df.to_csv(output_f)
-                        print(f"✅ Appended frequency data to existing {output_f}")
-                    except Exception as e:
-                        print(f"⚠️ Error appending to existing file, overwriting: {e}")
-                        df_freq.to_csv(output_f)
-                        print(f"✅ Saved frequency data to {output_f}")
-                else:
-                    df_freq.to_csv(output_f)
-                    print(f"✅ Saved frequency data to {output_f}")
+                    else:
+                        combined_df = df_freq
+                    # De-duplicate by index (timestamp), keep the latest
+                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                    # Sort by time
+                    combined_df = combined_df.sort_index()
+                    # Format timestamp index to string for CSV
+                    df_to_save = combined_df.copy()
+                    df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
+                    df_to_save.to_csv(output_f)
+                    print(f"✅ Saved frequency data (append mode) to {output_f}")
+                except Exception as e:
+                    print(f"❌ Failed to save frequency data: {e}")
 
             # Create and save amplitude DataFrame
             print(f"📊 Amplitude data summary: {len(amp_data)} columns")
             if amp_data:
+                # Keep DateTimeIndex during combination; format only when saving
                 df_amp = pd.DataFrame(amp_data)
                 df_amp.index.name = "Timestamp"
-                # Format timestamp index to full datetime format
-                df_amp.index = df_amp.index.strftime('%Y-%m-%d %H:%M:%S')
                 
-                # Append to existing file if it exists and reprocess_all is False
-                if not reprocess_all and os.path.exists(output_a):
-                    try:
+                try:
+                    if os.path.exists(output_a):
                         existing_df = pd.read_csv(output_a, index_col=0)
                         existing_df.index = pd.to_datetime(existing_df.index)
-                        # Combine existing and new data, avoiding duplicates
                         combined_df = pd.concat([existing_df, df_amp], axis=0)
-                        # Remove duplicates based on index (timestamp)
-                        combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
-                        combined_df.to_csv(output_a)
-                        print(f"✅ Appended amplitude data to existing {output_a}")
-                    except Exception as e:
-                        print(f"⚠️ Error appending to existing file, overwriting: {e}")
-                        df_amp.to_csv(output_a)
-                        print(f"✅ Saved amplitude data to {output_a}")
-                else:
-                    df_amp.to_csv(output_a)
-                    print(f"✅ Saved amplitude data to {output_a}")
+                    else:
+                        combined_df = df_amp
+                    # De-duplicate by index (timestamp), keep the latest
+                    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                    # Sort by time
+                    combined_df = combined_df.sort_index()
+                    # Format timestamp index to string for CSV
+                    df_to_save = combined_df.copy()
+                    df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
+                    df_to_save.to_csv(output_a)
+                    print(f"✅ Saved amplitude data (append mode) to {output_a}")
+                except Exception as e:
+                    print(f"❌ Failed to save amplitude data: {e}")
 
             return df_amp if amp_data else None
         else:
@@ -850,9 +848,12 @@ class FFT:
             
             df_freq_fitted = df_freq.copy()
             for column in df_freq.columns:
-                if len(df_freq[column].dropna()) > 10:  # Need enough data points
-                    cleaned_data = self.fit_trend(df_freq[column].dropna())
-                    df_freq_fitted.loc[df_freq[column].dropna().index, column] = cleaned_data
+                series = df_freq[column].dropna()
+                if len(series) > 10:  # Need enough data points
+                    cleaned_data = self.fit_trend(series)
+                    # Align by index to avoid shape mismatch
+                    cleaned_series = pd.Series(cleaned_data, index=series.index)
+                    df_freq_fitted.loc[series.index, column] = cleaned_series.values
                     print(f"   ✅ Applied trend fitting to {column}")
                 else:
                     print(f"   ⚠️ Insufficient data for trend fitting in {column}")
@@ -870,9 +871,12 @@ class FFT:
             
             df_amp_fitted = df_amp.copy()
             for column in df_amp.columns:
-                if len(df_amp[column].dropna()) > 10:  # Need enough data points
-                    cleaned_data = self.fit_trend(df_amp[column].dropna())
-                    df_amp_fitted.loc[df_amp[column].dropna().index, column] = cleaned_data
+                series = df_amp[column].dropna()
+                if len(series) > 10:  # Need enough data points
+                    cleaned_data = self.fit_trend(series)
+                    # Align by index to avoid shape mismatch
+                    cleaned_series = pd.Series(cleaned_data, index=series.index)
+                    df_amp_fitted.loc[series.index, column] = cleaned_series.values
                     print(f"   ✅ Applied trend fitting to {column}")
                 else:
                     print(f"   ⚠️ Insufficient data for trend fitting in {column}")
