@@ -731,12 +731,14 @@ class FFT:
             print(f"✅ Processed {valid_column_count} valid columns from {filename}")
 
         # Convert results to DataFrame and save to CSV files
+        print(f"📊 Converting {len(fft_results)} FFT results to CSV files...")
         if fft_results:
             # Create DataFrames for frequencies and amplitudes
             freq_data = {}
             amp_data = {}
 
             for filename, results in fft_results.items():
+                print(f"   📄 Processing results from {filename}: {len(results)} columns")
                 # Extract timestamp from filename for indexing
                 timestamp_str = filename.replace(".csv", "")
                 try:
@@ -759,29 +761,67 @@ class FFT:
                         if column_name not in freq_data:
                             freq_data[column_name] = {}
                         freq_data[column_name][timestamp] = value
+                        print(f"      📈 Added frequency data for {column_name}: {value:.6f} Hz at {timestamp}")
                     elif key.endswith("_amp"):
                         column_name = key.replace("_amp", "")
                         if column_name not in amp_data:
                             amp_data[column_name] = {}
                         amp_data[column_name][timestamp] = value
+                        print(f"      📊 Added amplitude data for {column_name}: {value:.6f} at {timestamp}")
 
             # Create and save frequency DataFrame
+            print(f"📊 Frequency data summary: {len(freq_data)} columns")
             if freq_data:
                 df_freq = pd.DataFrame(freq_data)
                 df_freq.index.name = "Timestamp"
                 # Format timestamp index to full datetime format
                 df_freq.index = df_freq.index.strftime('%Y-%m-%d %H:%M:%S')
-                df_freq.to_csv(output_f)
-                print(f"✅ Saved frequency data to {output_f}")
+                
+                # Append to existing file if it exists and reprocess_all is False
+                if not reprocess_all and os.path.exists(output_f):
+                    try:
+                        existing_df = pd.read_csv(output_f, index_col=0)
+                        existing_df.index = pd.to_datetime(existing_df.index)
+                        # Combine existing and new data, avoiding duplicates
+                        combined_df = pd.concat([existing_df, df_freq], axis=0)
+                        # Remove duplicates based on index (timestamp)
+                        combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                        combined_df.to_csv(output_f)
+                        print(f"✅ Appended frequency data to existing {output_f}")
+                    except Exception as e:
+                        print(f"⚠️ Error appending to existing file, overwriting: {e}")
+                        df_freq.to_csv(output_f)
+                        print(f"✅ Saved frequency data to {output_f}")
+                else:
+                    df_freq.to_csv(output_f)
+                    print(f"✅ Saved frequency data to {output_f}")
 
             # Create and save amplitude DataFrame
+            print(f"📊 Amplitude data summary: {len(amp_data)} columns")
             if amp_data:
                 df_amp = pd.DataFrame(amp_data)
                 df_amp.index.name = "Timestamp"
                 # Format timestamp index to full datetime format
                 df_amp.index = df_amp.index.strftime('%Y-%m-%d %H:%M:%S')
-                df_amp.to_csv(output_a)
-                print(f"✅ Saved amplitude data to {output_a}")
+                
+                # Append to existing file if it exists and reprocess_all is False
+                if not reprocess_all and os.path.exists(output_a):
+                    try:
+                        existing_df = pd.read_csv(output_a, index_col=0)
+                        existing_df.index = pd.to_datetime(existing_df.index)
+                        # Combine existing and new data, avoiding duplicates
+                        combined_df = pd.concat([existing_df, df_amp], axis=0)
+                        # Remove duplicates based on index (timestamp)
+                        combined_df = combined_df[~combined_df.index.duplicated(keep='last')]
+                        combined_df.to_csv(output_a)
+                        print(f"✅ Appended amplitude data to existing {output_a}")
+                    except Exception as e:
+                        print(f"⚠️ Error appending to existing file, overwriting: {e}")
+                        df_amp.to_csv(output_a)
+                        print(f"✅ Saved amplitude data to {output_a}")
+                else:
+                    df_amp.to_csv(output_a)
+                    print(f"✅ Saved amplitude data to {output_a}")
 
             return df_amp if amp_data else None
         else:
