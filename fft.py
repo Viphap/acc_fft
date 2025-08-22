@@ -41,6 +41,9 @@ class FFT:
         self.processed_segments = self._load_tracking()
         
         self.latest_raw_csv_processed = self._load_raw_tracking()
+        
+        # Tracks segment filenames created during the most recent call to process_new_segments
+        self.segments_created_in_last_run = []
     
     def _round_timestamp_to_15min(self, timestamp):
         """
@@ -439,6 +442,8 @@ class FFT:
         
         processed_segment_names = []
         latest_raw_file_processed = self.latest_raw_csv_processed
+        # reset the list for this run
+        self.segments_created_in_last_run = []
         
         for i, segment in enumerate(unprocessed_segments):
             print(f"\n=== Processing Segment {i+1}/{len(unprocessed_segments)} ===")
@@ -463,6 +468,8 @@ class FFT:
                     latest_raw_file_processed = latest_file_in_segment
             
             print(f"✅ Created segment: {segment_name}")
+            # remember for compute_fft batching
+            self.segments_created_in_last_run.append(segment_name)
         
         # Update the raw CSV tracking
         if latest_raw_file_processed and latest_raw_file_processed != self.latest_raw_csv_processed:
@@ -583,9 +590,18 @@ class FFT:
             files_to_process = all_csv_files
             print("Processing all segment files (will append to existing output files)")
         else:
-            # Process only the latest (most recent) segment file
-            files_to_process = [all_csv_files[-1]]  # Last file in sorted list is the latest
-            print(f"Processing only the latest segment file: {files_to_process[0]}")
+            # Process all segments created in this run if available (batches)
+            if getattr(self, 'segments_created_in_last_run', None):
+                files_to_process = [f for f in all_csv_files if f in self.segments_created_in_last_run]
+                if not files_to_process:
+                    files_to_process = [all_csv_files[-1]]
+                    print(f"Processing only the latest segment file: {files_to_process[0]}")
+                else:
+                    print(f"Processing {len(files_to_process)} segment file(s) created in this run")
+            else:
+                # Fallback to latest only
+                files_to_process = [all_csv_files[-1]]
+                print(f"Processing only the latest segment file: {files_to_process[0]}")
 
         # Initialize a dictionary to store the results
         fft_results = {}
