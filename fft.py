@@ -873,7 +873,7 @@ class FFT:
             print(f"Publishing data for mode {mode_code} from CSV files...")
 
             mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=control["mqtt"]["client_id"])
-            mqtt_client.username_pw_set(control["mqtt"]["access_token"]["raw_acc"], None)
+            mqtt_client.username_pw_set(control["mqtt"]["access_token"][f"acc_fft_{mode_code}"], None)
             mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
             mqtt_client.loop_start()
 
