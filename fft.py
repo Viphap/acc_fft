@@ -74,16 +74,13 @@ class FFT:
         return rounded_timestamp
         
     def _load_tracking(self):
-        """Load tracking information (stores last processed raw CSV file)."""
+        """Load tracking information for processed segments (segment CSV filenames)."""
         try:
             if os.path.exists(self.tracking_file):
                 with open(self.tracking_file, 'r') as f:
-                    lines = [line.strip() for line in f.readlines() if line.strip()]
-                # Keep API shape as list but only the last raw file is relevant
-                if lines:
-                    print(f"📋 Loaded last processed raw file from tracking.txt: {lines[-1]}")
-                    return [lines[-1]]
-                return []
+                    segments = [line.strip() for line in f.readlines() if line.strip()]
+                print(f"📋 Loaded {len(segments)} processed segment(s) from tracking.txt")
+                return segments
             else:
                 print("📋 No tracking file found. Starting fresh.")
                 return []
@@ -91,12 +88,12 @@ class FFT:
             print(f"❌ Error loading tracking file: {e}")
             return []
     
-    def _save_tracking(self, latest_raw_file):
-        """Save tracking information: overwrite with the last processed raw CSV filename."""
+    def _save_tracking(self, segment_name):
+        """Append a processed segment CSV filename to tracking.txt."""
         try:
-            with open(self.tracking_file, 'w') as f:
-                f.write(f"{latest_raw_file}\n")
-            print(f"📝 Saved last processed raw file to tracking.txt: {latest_raw_file}")
+            with open(self.tracking_file, 'a') as f:
+                f.write(f"{segment_name}\n")
+            print(f"📝 Saved processed segment to tracking.txt: {segment_name}")
         except Exception as e:
             print(f"❌ Error saving segment tracking: {e}")
     
@@ -417,9 +414,16 @@ class FFT:
         # Group the new files into segments
         new_segments = self._group_files_by_segments(new_files)
         
-        # Since we track last raw CSV via control.json and tracking.txt,
-        # all segments built from _get_new_csv_files() are unprocessed by definition.
-        return new_segments
+        # Filter out segments that have already been processed (by segment filename)
+        unprocessed_segments = []
+        for segment in new_segments:
+            last_file_timestamp = self._extract_timestamp_from_filename(segment['files'][-1])
+            segment_name = f"{last_file_timestamp.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+            if segment_name not in self.processed_segments:
+                unprocessed_segments.append(segment)
+            else:
+                print(f"   ⏭️ Skipping already processed segment: {segment_name}")
+        return unprocessed_segments
     
     def process_new_segments(self):
         """Process new segments from the acquisition data."""
@@ -458,12 +462,14 @@ class FFT:
             # Merge files into segment
             self._merge_files_to_segment(segment['files'], segment_filepath)
             
-            # Mark tracking using the last raw CSV in this segment
+            # Mark processed segment and update tracking
+            self._save_tracking(segment_name)
+            self.processed_segments.append(segment_name)
+            processed_segment_names.append(segment_name)
+            
+            # Track the latest raw CSV file processed across all segments
             if segment['files']:
                 latest_file_in_segment = os.path.basename(segment['files'][-1])
-                self._save_tracking(latest_file_in_segment)
-                processed_segment_names.append(segment_name)
-                # Track the latest raw CSV file processed across all segments
                 if latest_raw_file_processed is None or latest_file_in_segment > latest_raw_file_processed:
                     latest_raw_file_processed = latest_file_in_segment
             
