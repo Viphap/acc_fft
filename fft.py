@@ -1012,12 +1012,6 @@ if __name__ == "__main__":
     elif 'error' in status['raw_tracking_info']:
         print(f"⚠️ Control.json tracking error: {status['raw_tracking_info']['error']}")
     
-    print()
-    
-    # Show preview of what will be processed
-    print("=== Processing Preview ===")
-    fft.preview_processing()
-    
     # Process new segments
     print("=== Processing New Segments ===")
     processed_segments = fft.process_new_segments()
