@@ -340,7 +340,8 @@ class FFT:
             timestamp_str = match.group(1)
             timestamp = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
             # Round to 15-minute interval
-            return self._round_timestamp_to_15min(timestamp)
+            # return self._round_timestamp_to_15min(timestamp)
+            return timestamp
         return None
     
     def _group_files_by_segments(self, files):
