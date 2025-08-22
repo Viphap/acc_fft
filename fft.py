@@ -271,6 +271,12 @@ class FFT:
         """Get all CSV files from the year/month/day/hour folder structure."""
         pattern = os.path.join(self.data_dir, "*", "*", "*", "*", "*.csv")
         files = glob.glob(pattern)
+        print(f"🔍 Searching for CSV files with pattern: {pattern}")
+        print(f"📁 Data directory: {self.data_dir}")
+        print(f"📄 Found {len(files)} CSV files")
+        if files:
+            print(f"   First file: {os.path.basename(files[0])}")
+            print(f"   Last file: {os.path.basename(files[-1])}")
         return sorted(files)
     
     def _get_new_csv_files(self):
@@ -477,6 +483,8 @@ class FFT:
         """Merge multiple CSV files into a single segment file."""
         segment_data_list = []
         
+        print(f"   🔍 Attempting to merge {len(files)} files to: {output_filepath}")
+        
         for file in files:
             try:
                 # Read CSV file (acquisition format has header)
@@ -498,8 +506,19 @@ class FFT:
                 concatenated_data.set_index('TIMESTAMP', inplace=True)
             
             # Save segment file
-            concatenated_data.to_csv(output_filepath)
-            print(f"   💾 Saved {len(concatenated_data)} rows to {os.path.basename(output_filepath)}")
+            try:
+                concatenated_data.to_csv(output_filepath)
+                print(f"   💾 Saved {len(concatenated_data)} rows to {os.path.basename(output_filepath)}")
+                print(f"   📁 File saved at: {output_filepath}")
+                
+                # Verify file was created
+                if os.path.exists(output_filepath):
+                    file_size = os.path.getsize(output_filepath)
+                    print(f"   ✅ File verified: {os.path.basename(output_filepath)} ({file_size} bytes)")
+                else:
+                    print(f"   ❌ File was not created: {output_filepath}")
+            except Exception as e:
+                print(f"   ❌ Error saving segment file: {e}")
         else:
             print(f"   ⚠️ No valid data found for segment")
     
@@ -962,7 +981,11 @@ if __name__ == "__main__":
         control = json.load(f)
     
     # Set up data directory from fetch config
-    data_dir = os.path.join(os.environ["ACC_PROJECT_DIR"], fetch_config["data_dir"])
+    data_dir = os.path.join(os.environ["ACC_PROJECT_DIR"], fetch_config["archive_dir"])
+    
+    print(f"🔍 Data directory path: {data_dir}")
+    print(f"🔍 ACC_PROJECT_DIR: {os.environ.get('ACC_PROJECT_DIR', 'Not set')}")
+    print(f"🔍 Fetch config archive_dir: {fetch_config.get('archive_dir', 'Not found')}")
     
     # Initialize FFT system
     n_files = control.get("n_files", 90)  # Default: 90 files per segment
