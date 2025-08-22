@@ -918,15 +918,18 @@ class FFT:
 
     def publish_mqtt_results(self, control, output_a, output_f, mode_code):
         """
-        Publish FFT results to MQTT, with the following logic:
-        - Delete previous 6 hours of data via MQTT command
-        - Republish all records in that 6 hour window (even if previously published)
-        - Publish any new records after the latest published timestamp
+        Publish FFT results to MQTT.
+        
+        Args:
+            control (dict): Control configuration
+            output_a (str): Amplitude output file path
+            output_f (str): Frequency output file path
+            mode_code (str): Mode code for this analysis
         """
         if not control.get("mqtt", {}).get("enabled", False):
             print(f"MQTT publishing is disabled for mode {mode_code}")
             return
-
+        
         try:
             # Check if output files exist
             output_files = []
@@ -934,7 +937,7 @@ class FFT:
                 output_files.append(output_a)
             if os.path.exists(output_f):
                 output_files.append(output_f)
-
+            
             if not output_files:
                 print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
                 return
@@ -946,58 +949,44 @@ class FFT:
             mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
             mqtt_client.loop_start()
 
-            # Get latest published timestamp for this mode (do not mutate per-file)
+            # Get latest published timestamp for this mode
             latest_published_key = f"latest_published_{mode_code}"
             latest_published = control.get("mqtt", {}).get(latest_published_key, None)
-
-            # Determine the 6-hour window to delete and republish
-            now = datetime.now()
-            if latest_published:
-                latest_published_dt = pd.to_datetime(latest_published)
-                # 6 hours before the latest published timestamp, or now if not available
-                window_start = latest_published_dt - timedelta(hours=6)
-            else:
-                # If no previous publish, use now-6h as window start
-                window_start = now - timedelta(hours=6)
-                latest_published_dt = None
-
-            window_end = now
-
-            # Send MQTT command to delete previous 6 hours of data
-            # The delete command format is assumed; adjust as needed for your backend
-            delete_command = {
-                "command": "delete",
-                "mode": mode_code,
-                "from": window_start.strftime("%Y-%m-%d %H:%M:%S"),
-                "to": window_end.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            print(f"🗑️ Sending MQTT delete command for mode {mode_code}: {delete_command}")
-            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(delete_command))
-            result.wait_for_publish()
-            if result.is_published():
-                print(f"✅ Delete command published for {mode_code} ({delete_command['from']} to {delete_command['to']})")
-            else:
-                print(f"⚠️ Failed to publish delete command for {mode_code}")
-
-            # Track the maximum timestamp published across all files this run
-            global_max_published_ts = None
+            
+            latest_published_timestamp = None
 
             for file in output_files:
                 try:
                     df = pd.read_csv(file)
                     df.set_index("Timestamp", inplace=True)
                     df.index = pd.to_datetime(df.index)
-                    # Ensure chronological order
-                    df = df.sort_index()
+                    
+                    # Round timestamps to 15-minute intervals for comparison
+                    df.index = df.index.map(self._round_timestamp_to_15min)
 
-                    # Republish all records in the previous 6 hours window (even if previously published)
-                    mask_6h = (df.index >= window_start) & (df.index <= window_end)
-                    df_6h = df[mask_6h]
-                    print(f"Republishing {len(df_6h)} records from {file} in 6-hour window ({window_start} to {window_end})")
+                    # Filter data to only include records after the latest published timestamp
+                    if latest_published:
+                        latest_published_dt = pd.to_datetime(latest_published)
+                        latest_published_dt = self._round_timestamp_to_15min(latest_published_dt)
+                        df = df[df.index > latest_published_dt]
+                        print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
+                    else:
+                        print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
+                    
+                    if df.empty:
+                        print(f"No new data to publish from {file}")
+                        continue
 
-                    published_count_6h = 0
-                    for index, row in df_6h.iterrows():
-                        rounded_timestamp = pd.to_datetime(index)
+                    # Convert index back to string format for publishing
+                    df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
+
+                    # Columns already have _amp or _freq suffixes from the file
+                    print(f"Publishing {len(df)} new records from {file}")
+
+                    published_count = 0
+                    for index, row in df.iterrows():
+                        # Round the timestamp to 15-minute interval for MQTT publishing
+                        rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index))
                         message = {
                             "ts": int(((rounded_timestamp - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
                             "values": {
@@ -1007,62 +996,34 @@ class FFT:
                         }
                         result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
                         result.wait_for_publish()
+                        
                         if result.is_published():
-                            published_count_6h += 1
-                            if global_max_published_ts is None or rounded_timestamp > global_max_published_ts:
-                                global_max_published_ts = rounded_timestamp
+                            published_count += 1
+                            # Track the latest timestamp that was successfully published (using rounded timestamp)
+                            if latest_published_timestamp is None or rounded_timestamp > pd.to_datetime(latest_published_timestamp):
+                                latest_published_timestamp = rounded_timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                                print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
                         else:
                             print(f"⚠️ Failed to publish record for timestamp: {index}")
-
-                    print(f"✅ Republished {published_count_6h} records from {file} in 6-hour window")
-
-                    # Now publish any new records after the latest published timestamp (if any)
-                    if latest_published_dt is not None:
-                        mask_new = df.index > latest_published_dt
-                        # Exclude those already in the 6h window (to avoid double-publish)
-                        mask_new = mask_new & (~mask_6h)
-                        df_new = df[mask_new]
-                        print(f"Publishing {len(df_new)} new records from {file} after {latest_published_dt}")
-
-                        published_count_new = 0
-                        for index, row in df_new.iterrows():
-                            rounded_timestamp = pd.to_datetime(index)
-                            message = {
-                                "ts": int(((rounded_timestamp - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
-                                "values": {
-                                    "timestamp": rounded_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                                    **{col: float(row[col]) for col in row.index},
-                                },
-                            }
-                            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
-                            result.wait_for_publish()
-                            if result.is_published():
-                                published_count_new += 1
-                                if global_max_published_ts is None or rounded_timestamp > global_max_published_ts:
-                                    global_max_published_ts = rounded_timestamp
-                            else:
-                                print(f"⚠️ Failed to publish record for timestamp: {index}")
-
-                        print(f"✅ Published {published_count_new} new records from {file} after {latest_published_dt}")
-
+                        
+                    print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
                 except Exception as e:
                     print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
 
             # Update the latest published timestamp in control.json
-            latest_published_timestamp = global_max_published_ts.strftime("%Y-%m-%d %H:%M:%S") if global_max_published_ts is not None else None
             print(f"🔄 Updating control.json with latest timestamp: {latest_published_timestamp}")
-
+            
             # Update control dictionary in memory
             if "mqtt" not in control:
                 control["mqtt"] = {}
-            control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp is not None else latest_published
-
+            control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
+            
             # Save updated control.json
             try:
                 with open("control.json", "w") as f:
                     json.dump(control, f, indent=4)
                 print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp if latest_published_timestamp != None else latest_published}")
-
+                
                 # Verify the update by reading the file back
                 with open("control.json", "r") as f:
                     updated_control = json.load(f)
@@ -1070,7 +1031,7 @@ class FFT:
                         print(f"✅ Verified: timestamp saved correctly in control.json")
                     else:
                         print(f"⚠️ Warning: timestamp verification failed")
-
+                        
             except Exception as e:
                 print(f"❌ Failed to update control.json: {e}")
                 import traceback
@@ -1078,7 +1039,7 @@ class FFT:
 
             mqtt_client.loop_stop()
             mqtt_client.disconnect()
-
+            
         except Exception as e:
             print(f"Error in MQTT publishing: {e}")
 
