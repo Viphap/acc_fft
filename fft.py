@@ -660,7 +660,15 @@ class FFT:
         if reprocess_all:
             # Process all files
             files_to_process = all_csv_files
-            print("Processing all segment files (will append to existing output files)")
+            print(f"Processing all {len(files_to_process)} segment files (reprocess_all=True)")
+            
+            # Clear existing output files when reprocessing all
+            if os.path.exists(output_f):
+                os.remove(output_f)
+                print(f"   🗑️ Cleared existing frequency output file: {output_f}")
+            if os.path.exists(output_a):
+                os.remove(output_a)
+                print(f"   🗑️ Cleared existing amplitude output file: {output_a}")
         else:
             # Process all segments created in this run if available (batches)
             if getattr(self, 'segments_created_in_last_run', None):
@@ -1059,13 +1067,22 @@ if __name__ == "__main__":
     elif 'error' in status['raw_tracking_info']:
         print(f"⚠️ Control.json tracking error: {status['raw_tracking_info']['error']}")
     
-    # Process new segments
-    print("=== Processing New Segments ===")
-    processed_segments = fft.process_new_segments()
+    # Check if we should reprocess all existing segments
+    reprocess_all = control.get("reprocess_all", False)
     
-    if not processed_segments:
-        print("No new segments to process. Exiting.")
-        exit(0)
+    if reprocess_all:
+        print("=== Reprocessing All Existing Segments ===")
+        # When reprocessing all, we don't need to process new segments first
+        # The compute_fft method will handle processing all existing segment files
+        processed_segments = []  # Empty list since we're not processing new segments
+    else:
+        # Process new segments
+        print("=== Processing New Segments ===")
+        processed_segments = fft.process_new_segments()
+        
+        if not processed_segments:
+            print("No new segments to process. Exiting.")
+            exit(0)
     
     # Prepare modes to process from control.json
     modes_to_process_raw = control.get("mode_to_process", [])
@@ -1090,7 +1107,6 @@ if __name__ == "__main__":
         output_f = f"output_f_{mode_code}.csv"
 
         print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
-        reprocess_all = control.get("reprocess_all", False)
         df_raw = fft.compute_fft(
             freq_min=freq_min,
             freq_max=freq_max,
