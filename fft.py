@@ -40,6 +40,8 @@ class FFT:
         self.tracking_file = os.path.join(self.output_dir, "tracking.txt")
         # Latest processed segment CSV (single-line lightweight tracking)
         self.latest_segment_processed = self._load_latest_segment_tracking()
+        # Backward-compat attribute used by get_tracking_status
+        self.processed_segments = [self.latest_segment_processed] if self.latest_segment_processed else []
         
         self.latest_raw_csv_processed = self._load_raw_tracking()
         
@@ -187,6 +189,7 @@ class FFT:
             'segment_tracking_file': self.tracking_file,
             'raw_csv_tracking_source': 'control.json',
             'processed_segments_count': len(self.processed_segments),
+            'latest_segment_processed': self.latest_segment_processed,
             'latest_raw_csv_processed': self.latest_raw_csv_processed,
             'raw_tracking_info': raw_tracking_info,
             'output_directory': self.output_dir,
