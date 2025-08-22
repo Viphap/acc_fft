@@ -21,7 +21,8 @@ class DataAcquisition:
                  buffer_read_interval=None, data_dir=None, raw_mqtt=None,
                  mqtt_host=None, mqtt_port=None, mqtt_username=None,
                  mqtt_client_id=None,
-                 mqtt_password=None, mqtt_topic=None, mqtt_enable=False):
+                 mqtt_password=None, mqtt_topic=None, mqtt_enable=False,
+                 saved_interval=10.0):
         """
         Initialize the DataAcquisition system.
         
@@ -39,19 +40,21 @@ class DataAcquisition:
             mqtt_password (str): MQTT password
             mqtt_topic (str): MQTT topic to publish to
             mqtt_enable (bool): Enable/disable MQTT publishing
+            saved_interval (float): Interval in seconds for file separation (default: 10.0)
         """
         # DAQ Configuration
         self.device_name = device_name
         self.channels_to_read = channels_to_read
         self.sample_rate = sample_rate
         self.buffer_read_interval = buffer_read_interval
+        self.saved_interval = saved_interval
         
         # File Management
         self.root_dir = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
         self.data_dir = os.path.join(self.root_dir, data_dir).replace('\\', '/')
         self.current_csv_file = None
         self.current_csv_writer = None
-        self.current_minute_for_file = None
+        self.current_interval_start = None
         
         # MQTT Configuration
         self.mqtt_enable = mqtt_enable
@@ -188,18 +191,12 @@ class DataAcquisition:
         """Internal method to publish data to MQTT."""
         if self.mqtt_connected:
             try:
-                # Round timestamp to 15-minute interval
-                minute = timestamp_dt.minute
-                interval = minute // 15
-                rounded_minute = interval * 15
-                rounded_timestamp_dt = timestamp_dt.replace(minute=rounded_minute, second=0, microsecond=0)
-                rounded_timestamp_str = rounded_timestamp_dt.strftime('%Y-%m-%d %H:%M:%S')
-                
+                # Use original timestamp with millisecond precision
                 # Adjust timestamp (subtract 7 hours)
-                timestamp_dt_adjusted = rounded_timestamp_dt - timedelta(hours=7)
+                timestamp_dt_adjusted = timestamp_dt - timedelta(hours=7)
                 value_ts_millis = int(timestamp_dt_adjusted.timestamp() * 1000)
                 
-                values_dict = {"timestamp": rounded_timestamp_str}
+                values_dict = {"timestamp": timestamp_str}
                 for ch in self.channels_to_read:
                     channel_name_for_column = ch.replace('/', '')
                     values_dict[f'Current_(mA)_{channel_name_for_column}'] = data_row[f'Current_(mA)_{channel_name_for_column}']
@@ -219,30 +216,32 @@ class DataAcquisition:
     
     def _manage_csv_file(self, timestamp_dt):
         """Internal method to manage CSV file creation and switching."""
-        # Round to 15-minute interval
-        minute = timestamp_dt.minute
-        interval = minute // 15
-        rounded_minute = interval * 15
-        minute_of_data = timestamp_dt.replace(minute=rounded_minute, second=0, microsecond=0)
+        # Calculate interval start based on saved_interval
+        timestamp_seconds = timestamp_dt.timestamp()
+        interval_start_seconds = int(timestamp_seconds // self.saved_interval) * self.saved_interval
         
-        if self.current_minute_for_file is None or minute_of_data > self.current_minute_for_file:
+        # Use local time for filename without timezone conversion
+        interval_start_dt = datetime.fromtimestamp(interval_start_seconds, tz=None)
+        
+        if self.current_interval_start is None or interval_start_dt > self.current_interval_start:
             if self.current_csv_file:
                 self.current_csv_file.close()
-                print(f"File Processor: Đã đóng file cũ cho phút {self.current_minute_for_file.strftime('%Y-%m-%d %H:%M')}.")
+                print(f"File Processor: Đã đóng file cũ cho khoảng thời gian {self.current_interval_start.strftime('%Y-%m-%d %H:%M:%S')}.")
             
-            self.current_minute_for_file = minute_of_data
+            self.current_interval_start = interval_start_dt
             
-            # Create year/month/day/hour folder structure
-            year_folder = str(self.current_minute_for_file.year)
-            month_folder = f"{self.current_minute_for_file.month:02d}"
-            day_folder = f"{self.current_minute_for_file.day:02d}"
-            hour_folder = f"{self.current_minute_for_file.hour:02d}"
+            # Create year/month/day/hour folder structure using local time
+            year_folder = str(self.current_interval_start.year)
+            month_folder = f"{self.current_interval_start.month:02d}"
+            day_folder = f"{self.current_interval_start.day:02d}"
+            hour_folder = f"{self.current_interval_start.hour:02d}"
             
             # Create the full path: data_dir/year/month/day/hour/
             folder_path = os.path.join(self.data_dir, year_folder, month_folder, day_folder, hour_folder)
             os.makedirs(folder_path, exist_ok=True)
             
-            filename = f"daq_data_{self.current_minute_for_file.strftime('%Y%m%d_%H%M%S')}.csv"
+            # Use local time for filename
+            filename = f"daq_data_{self.current_interval_start.strftime('%Y%m%d_%H%M%S')}.csv"
             filepath = os.path.join(folder_path, filename)
             
             self.current_csv_file = open(filepath, 'a', newline='', encoding='utf-8')
@@ -258,7 +257,7 @@ class DataAcquisition:
     
     def _process_and_save_data(self):
         """Internal method to process data and save to CSV files."""
-        print(f"File Processor: Bắt đầu luồng xử lý và lưu file. Dữ liệu sẽ được lưu vào: '{self.data_dir}' và chia theo phút.")
+        print(f"File Processor: Bắt đầu luồng xử lý và lưu file. Dữ liệu sẽ được lưu vào: '{self.data_dir}' và chia theo khoảng {self.saved_interval} giây.")
         
         # Connect to MQTT only if enabled
         if self.raw_mqtt:
@@ -289,17 +288,13 @@ class DataAcquisition:
                 
                 # Process each row
                 for index, row in df_segment.iterrows():
-                    timestamp_dt = row['TIMESTAMP_DT']
+                    timestamp_dt = row['TIMESTAMP_DT'] - timedelta(hours=7)
                     
-                    # Round timestamp to 15-minute interval
-                    minute = timestamp_dt.minute
-                    interval = minute // 15
-                    rounded_minute = interval * 15
-                    rounded_timestamp_dt = timestamp_dt.replace(minute=rounded_minute, second=0, microsecond=0)
-                    rounded_timestamp_str = rounded_timestamp_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    # Keep original timestamp with millisecond precision
+                    timestamp_str = timestamp_dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]  # Keep milliseconds
                     
                     data_row_to_save = row.drop(labels=['TIMESTAMP_DT']).to_dict()
-                    data_row_to_save['TIMESTAMP'] = rounded_timestamp_str  # Update with rounded timestamp
+                    data_row_to_save['TIMESTAMP'] = timestamp_str  # Keep original timestamp with milliseconds
                     
                     # Manage CSV file first
                     data_file_path = self._manage_csv_file(timestamp_dt)
@@ -308,14 +303,14 @@ class DataAcquisition:
                     self._update_control_json_with_path(data_file_path, timestamp_dt)
                     
                     # Write to CSV first (save before publishing)
-                    row_values = [rounded_timestamp_str] + \
+                    row_values = [timestamp_str] + \
                                  [data_row_to_save[f'Current_(mA)_{ch.replace("/", "")}'] for ch in self.channels_to_read]
                     self.current_csv_writer.writerow(row_values)
                     self.current_csv_file.flush()
                     
                     # Publish to MQTT after saving (only if enabled)
                     if self.raw_mqtt:
-                        self._publish_mqtt_data(timestamp_dt, rounded_timestamp_str, data_row_to_save)
+                        self._publish_mqtt_data(timestamp_dt, timestamp_str, data_row_to_save)
                 
                 self.data_queue.task_done()
                 
@@ -372,7 +367,7 @@ class DataAcquisition:
     
     def start(self):
         """Start the data acquisition system."""
-        print(f"Bắt đầu chương trình DAQ Logger (liên tục, lưu cục bộ, chia file theo phút).")
+        print(f"Bắt đầu chương trình DAQ Logger (liên tục, lưu cục bộ, chia file theo khoảng {self.saved_interval} giây).")
         
         # Start DAQ reading thread
         self.daq_thread = threading.Thread(
@@ -436,7 +431,8 @@ if __name__ == "__main__":
         mqtt_client_id=control_config['mqtt']['client_id'],
         mqtt_topic=control_config['mqtt']['topic'],
         mqtt_enable=control_config['mqtt']['enabled'],
-        raw_mqtt=fetch_config['mqtt_enable']
+        raw_mqtt=fetch_config['mqtt_enable'],
+        saved_interval=fetch_config['saved_interval']
     )
     
     daq_system.run()

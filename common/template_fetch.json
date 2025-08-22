@@ -4,5 +4,6 @@
     "channels": [],
     "sample_rate": null,
     "interval": null,
+    "saved_interval": null,
     "archive_dir": "raw"
 }
