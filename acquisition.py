@@ -18,7 +18,7 @@ class DataAcquisition:
     """
     
     def __init__(self, device_name, channels_to_read, sample_rate=None, 
-                 buffer_read_interval=None, data_dir=None,
+                 buffer_read_interval=None, data_dir=None, raw_mqtt=None,
                  mqtt_host=None, mqtt_port=None, mqtt_username=None,
                  mqtt_client_id=None,
                  mqtt_password=None, mqtt_topic=None, mqtt_enable=False):
@@ -31,6 +31,7 @@ class DataAcquisition:
             sample_rate (float): Sampling rate in Hz
             buffer_read_interval (float): Buffer read interval in seconds
             data_dir (str): Directory to store CSV files
+            raw_mqtt (bool): Enable/disable raw MQTT publishing
             mqtt_host (str): MQTT broker host
             mqtt_port (int): MQTT broker port
             mqtt_username (str): MQTT username/token
@@ -54,6 +55,7 @@ class DataAcquisition:
         
         # MQTT Configuration
         self.mqtt_enable = mqtt_enable
+        self.raw_mqtt = raw_mqtt
         self.mqtt_host = mqtt_host
         self.mqtt_port = mqtt_port
         self.mqtt_username = mqtt_username
@@ -259,7 +261,7 @@ class DataAcquisition:
         print(f"File Processor: Bắt đầu luồng xử lý và lưu file. Dữ liệu sẽ được lưu vào: '{self.data_dir}' và chia theo phút.")
         
         # Connect to MQTT only if enabled
-        if self.mqtt_enable:
+        if self.raw_mqtt:
             self._connect_mqtt()
             
             if not self.mqtt_connected and self.stop_event.is_set():
@@ -312,7 +314,7 @@ class DataAcquisition:
                     self.current_csv_file.flush()
                     
                     # Publish to MQTT after saving (only if enabled)
-                    if self.mqtt_enable:
+                    if self.raw_mqtt:
                         self._publish_mqtt_data(timestamp_dt, rounded_timestamp_str, data_row_to_save)
                 
                 self.data_queue.task_done()
@@ -331,7 +333,7 @@ class DataAcquisition:
             print(f"File Processor: Đã đóng file cuối cùng.")
         
         # Cleanup MQTT only if it was enabled
-        if self.mqtt_enable and self.mqtt_client and self.mqtt_connected:
+        if self.raw_mqtt and self.mqtt_client and self.mqtt_connected:
             try:
                 self.mqtt_client.loop_stop()
                 self.mqtt_client.disconnect()
@@ -433,7 +435,8 @@ if __name__ == "__main__":
         mqtt_username=control_config['mqtt']['access_token']['raw_acc'],
         mqtt_client_id=control_config['mqtt']['client_id'],
         mqtt_topic=control_config['mqtt']['topic'],
-        mqtt_enable=control_config['mqtt']['enabled']
+        mqtt_enable=control_config['mqtt']['enabled'],
+        raw_mqtt=fetch_config['mqtt_enable']
     )
     
     daq_system.run()

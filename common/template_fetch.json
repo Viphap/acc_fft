@@ -1,4 +1,5 @@
 {
+    "mqtt_enable": false,
     "device_name": "",
     "channels": [],
     "sample_rate": null,
