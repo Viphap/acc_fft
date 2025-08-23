@@ -300,7 +300,7 @@ class DataAcquisition:
                     data_file_path = self._manage_csv_file(timestamp_dt)
                     
                     # Update control.json with the current data file path
-                    self._update_control_json_with_path(data_file_path, timestamp_dt)
+                    # self._update_control_json_with_path(data_file_path, timestamp_dt)
                     
                     # Write to CSV first (save before publishing)
                     row_values = [timestamp_str] + \
