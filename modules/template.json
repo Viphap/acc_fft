@@ -1,5 +1,7 @@
 {
     "in_dir": "",
+    "fetch_enabled": true,
+    "process_enabled": true,
     "ftp": {
         "host": "",
         "port": null,

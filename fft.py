@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import argparse
+import time
 from datetime import datetime, timedelta
 from ftplib import FTP
 
@@ -18,20 +20,131 @@ class FFT:
             file_batches  # Number of batches of 30 files to fetch (None for infinite)
         )
         self.n_files = n_files
-        os.makedirs(in_dir + "data", exist_ok=True)
+        os.makedirs(in_dir + "raw", exist_ok=True)
         self.filter_filenames = []
         
         # Note: This class now includes continuous interval checking to ensure
         # that only files with continuous 10-second intervals are processed,
         # preventing broken/discrete data from being included in the analysis.
 
-    def check_continuous_intervals(self, files, expected_interval_seconds=10):
+    def analyze_column_compatibility(self, file_list):
+        """
+        Analyze column structures across multiple files to understand compatibility.
+        
+        Args:
+            file_list: List of file paths to analyze
+            
+        Returns:
+            dict: Analysis results including column sets, compatibility info
+        """
+        if not file_list:
+            return {}
+        
+        print(f"🔍 Analyzing column compatibility across {len(file_list)} files...")
+        
+        column_analysis = {
+            'files_analyzed': len(file_list),
+            'column_sets': [],
+            'common_columns': set(),
+            'all_columns': set(),
+            'compatibility_issues': []
+        }
+        
+        file_columns = {}
+        
+        # Analyze each file's column structure
+        for i, file_path in enumerate(file_list[:5]):  # Limit to first 5 files for efficiency
+            try:
+                # Read just the header to get column names
+                sample_data = pd.read_csv(file_path, skiprows=1, nrows=0, engine="python")
+                cols = set(sample_data.columns)
+                
+                file_columns[os.path.basename(file_path)] = cols
+                column_analysis['column_sets'].append(cols)
+                column_analysis['all_columns'].update(cols)
+                
+                if i == 0:
+                    column_analysis['common_columns'] = cols.copy()
+                else:
+                    column_analysis['common_columns'].intersection_update(cols)
+                    
+            except Exception as e:
+                print(f"   ⚠️ Could not analyze {file_path}: {e}")
+                column_analysis['compatibility_issues'].append(f"Failed to read {os.path.basename(file_path)}: {e}")
+        
+        # Analyze compatibility
+        if column_analysis['column_sets']:
+            unique_column_sets = []
+            for col_set in column_analysis['column_sets']:
+                if col_set not in unique_column_sets:
+                    unique_column_sets.append(col_set)
+            
+            column_analysis['unique_structures'] = len(unique_column_sets)
+            column_analysis['is_uniform'] = len(unique_column_sets) == 1
+            
+            if not column_analysis['is_uniform']:
+                print(f"   ⚠️ Found {len(unique_column_sets)} different column structures")
+                for i, col_set in enumerate(unique_column_sets):
+                    print(f"   📋 Structure {i+1}: {len(col_set)} columns")
+            else:
+                print(f"   ✅ All files have consistent column structure ({len(column_analysis['all_columns'])} columns)")
+        
+        return column_analysis
+
+    def get_column_processing_strategy(self, column_name):
+        """
+        Determine the appropriate processing strategy for a given column.
+        
+        Args:
+            column_name: Name of the column to analyze
+            
+        Returns:
+            dict: Processing strategy information
+        """
+        # Define flexible patterns for different column types
+        patterns = {
+            'mode_filtered': {
+                'patterns': ['SC', 'SK', 'HL_var_1', 'HL_var_2'],
+                'freq_range': 'mode_specific',  # Use freq_min, freq_max from mode
+                'description': 'Mode-specific frequency filtering'
+            },
+            'native_peak': {
+                'patterns': ['HL_var_3', 'HL_var_4', 'HL_var_5'],
+                'freq_range': [0.0, 5.0],
+                'description': 'Native peak detection'
+            },
+            'generic': {
+                'patterns': [],  # Catch-all
+                'freq_range': [0.0, 5.0],
+                'description': 'Generic processing for unknown columns'
+            }
+        }
+        
+        # Determine strategy based on column name patterns
+        for strategy_name, strategy_info in patterns.items():
+            if any(pattern in column_name for pattern in strategy_info['patterns']):
+                return {
+                    'strategy': strategy_name,
+                    'freq_range': strategy_info['freq_range'],
+                    'description': strategy_info['description']
+                }
+        
+        # Default to generic strategy for unknown columns
+        return {
+            'strategy': 'generic',
+            'freq_range': patterns['generic']['freq_range'],
+            'description': 'Generic processing for new/unknown column type'
+        }
+
+    def check_continuous_intervals(self, files, expected_interval_seconds=10, file_dir=None):
         """
         Check if files have continuous time intervals and return only continuous chunks.
+        Now includes time jump detection and correction.
         
         Args:
             files: List of filenames to check
             expected_interval_seconds: Expected interval between files in seconds (default: 10)
+            file_dir: Directory containing the files (optional, for time jump detection)
             
         Returns:
             List of continuous file chunks, where each chunk is a list of files with continuous timestamps
@@ -39,11 +152,18 @@ class FFT:
         if not files:
             return []
         
-        # Extract timestamps and sort files
+        # First, detect and correct any time jumps
+        corrected_timestamps = self.detect_and_correct_time_jumps(files, file_dir)
+        
+        # Extract timestamps and sort files using corrected timestamps
         file_timestamps = []
         for file in files:
             try:
-                timestamp = self.extract_timestamp_for_sorting(file)
+                # Use corrected timestamp if available, otherwise fall back to basic extraction
+                if file in corrected_timestamps:
+                    timestamp = corrected_timestamps[file]
+                else:
+                    timestamp = self.extract_timestamp_for_sorting(file)
                 file_timestamps.append((file, timestamp))
             except Exception as e:
                 print(f"   ⚠️ Could not extract timestamp from {file}: {e}")
@@ -103,9 +223,14 @@ class FFT:
         
         return continuous_chunks
 
-    def file_check(self):
-        path = self.in_dir + "tracking.txt"
-        print(f"📋 Checking tracking file: {path}")
+    def file_check(self, use_download_tracking=False):
+        # Choose appropriate tracking file based on operation
+        if use_download_tracking:
+            path = self.in_dir + "download_tracking.txt"
+            print(f"📋 Checking download tracking file: {path}")
+        else:
+            path = self.in_dir + "process_tracking.txt"
+            print(f"📋 Checking process tracking file: {path}")
         
         if not os.path.exists(path):
             print("   📝 Creating new tracking file (first run)")
@@ -116,25 +241,53 @@ class FFT:
         with open(path, "r") as f:
             latest_merged_files = f.readline().strip()
 
-            # If tracking file is empty, process all files (first run - fetch everything)
+            # If tracking file is empty, process files in proper chunks (first run)
             if not latest_merged_files:
-                print(f"   🔄 Tracking file is empty - processing all {len(self.files)} files (first run)")
-                all_files = [self.in_dir + "data/" + f for f in self.files]
+                print(f"   🔄 Tracking file is empty - processing files in proper chunks (first run)")
                 
                 # Check for continuous intervals
-                print(f"   🔍 Checking for continuous time intervals in {len(all_files)} files...")
-                continuous_chunks = self.check_continuous_intervals(self.files)
+                print(f"   🔍 Checking for continuous time intervals in {len(self.files)} files...")
+                continuous_chunks = self.check_continuous_intervals(self.files, file_dir=self.in_dir + "raw/")
                 
                 if continuous_chunks:
-                    # Use the largest continuous chunk
-                    largest_chunk = max(continuous_chunks, key=len)
-                    self.filter_filenames = [self.in_dir + "data/" + f for f in largest_chunk]
+                    # For first run, process files in proper chunks (n_files per batch)
+                    # Start with the earliest continuous chunk that can satisfy n_files
+                    sorted_chunks = sorted(continuous_chunks, key=lambda x: self.extract_timestamp_for_sorting(x[0]))
+                    
+                    if sorted_chunks:
+                        # For first run, check if we have a large amount of data
+                        total_files_available = sum(len(chunk) for chunk in sorted_chunks)
+                        print(f"   📊 First run analysis: {len(sorted_chunks)} continuous chunks with {total_files_available} total files")
+                        
+                        # Prefer the earliest chunk with at least n_files
+                        candidate_chunk = None
+                        for ch in sorted_chunks:
+                            if len(ch) >= self.n_files:
+                                candidate_chunk = ch
+                                break
+                        # Fallback to the largest chunk if none satisfy n_files
+                        if candidate_chunk is None:
+                            candidate_chunk = max(sorted_chunks, key=len)
+                        
+                        limited_chunk = candidate_chunk[: self.n_files]
+                        # Find actual file paths for organized files
+                        self.filter_filenames = []
+                        for filename in limited_chunk:
+                            file_path = self.find_file_in_raw_directory(filename)
+                            if file_path:
+                                self.filter_filenames.append(file_path)
+                            else:
+                                print(f"   ⚠️ Could not find file: {filename}")
+                        
+                        if not self.filter_filenames:
+                            print(f"   ❌ No files found in raw directory")
+                            self.filter_filenames = []
                     
                     # Calculate time span for the selected chunk
-                    chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
-                    chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
+                    chunk_start = self.extract_timestamp_for_sorting(limited_chunk[0])
+                    chunk_end = self.extract_timestamp_for_sorting(limited_chunk[-1])
                     chunk_duration = (chunk_end - chunk_start).total_seconds()
-                    print(f"   ✅ Selected largest continuous chunk: {len(self.filter_filenames)} files")
+                    print(f"   ✅ First run: selected {len(self.filter_filenames)} continuous files")
                     print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
                     print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
                     
@@ -144,8 +297,8 @@ class FFT:
                         if self.file_batches is not None:
                             print(f"   ⚠️ This may result in incomplete processing")
                 else:
-                    print(f"   ⚠️ No continuous chunks found, processing all files")
-                    self.filter_filenames = all_files
+                    print(f"   ⚠️ No continuous chunks found, cannot process")
+                    self.filter_filenames = []
             else:
                 print(f"   📅 Last processed file: {latest_merged_files}")
                 
@@ -158,48 +311,60 @@ class FFT:
                 latest_file_index = self.find_file_index(sorted_files, latest_merged_files)
                 
                 if latest_file_index is not None:
-                    # Get all files after the latest processed file (more efficient than looping)
+                                    # Get all files after the latest processed file (more efficient than looping)
                     newer_files = sorted_files[latest_file_index + 1:]
-                    newer_files = [self.in_dir + "data/" + f for f in newer_files]
+                    newer_files = [self.in_dir + "raw/" + f for f in newer_files]
                     print(f"   ✅ Found {len(newer_files)} newer files than {latest_merged_files} (using efficient index search)")
                     print(f"   📊 Search efficiency: O(log n) instead of O(n) - processed {len(self.files)} files in {len(sorted_files)} sorted positions")
                 else:
                     # Fallback: if file not found, process all files
                     print(f"   ⚠️ Latest file {latest_merged_files} not found in current file list, processing all files")
-                    newer_files = [self.in_dir + "data/" + f for f in self.files]
+                    newer_files = [self.in_dir + "raw/" + f for f in self.files]
                 
                 # Check for continuous intervals in newer files
                 print(f"   🔍 Checking for continuous time intervals in {len(newer_files)} newer files...")
                 newer_files_basenames = [os.path.basename(f) for f in newer_files]
-                continuous_chunks = self.check_continuous_intervals(newer_files_basenames)
+                continuous_chunks = self.check_continuous_intervals(newer_files_basenames, file_dir=self.in_dir + "raw/")
                 
                 if continuous_chunks:
-                    # Use the largest continuous chunk
-                    largest_chunk = max(continuous_chunks, key=len)
-                    continuous_files = [self.in_dir + "data/" + f for f in largest_chunk]
+                    # Choose the earliest continuous chunk that can satisfy n_files, else the largest
+                    sorted_chunks = sorted(continuous_chunks, key=lambda x: self.extract_timestamp_for_sorting(x[0]))
+                    candidate_chunk = None
+                    for ch in sorted_chunks:
+                        if len(ch) >= self.n_files:
+                            candidate_chunk = ch
+                            break
+                    if candidate_chunk is None:
+                        candidate_chunk = max(sorted_chunks, key=len)
                     
-                    # Calculate time span for the selected chunk
-                    chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
-                    chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
+                    # Find actual file paths for organized files
+                    continuous_files = []
+                    for filename in candidate_chunk:
+                        file_path = self.find_file_in_raw_directory(filename)
+                        if file_path:
+                            continuous_files.append(file_path)
+                        else:
+                            print(f"   ⚠️ Could not find file: {filename}")
+                    
+                    # Calculate time span for the selected chunk (bounded to n_files if batch mode)
+                    chosen_files = continuous_files if self.file_batches is None else continuous_files[: self.n_files]
+                    self.filter_filenames = chosen_files
+                    
+                    ts_files = [os.path.basename(f) for f in chosen_files]
+                    chunk_start = self.extract_timestamp_for_sorting(ts_files[0])
+                    chunk_end = self.extract_timestamp_for_sorting(ts_files[-1])
                     chunk_duration = (chunk_end - chunk_start).total_seconds()
                     
-                    # If file_batches is None, fetch all continuous files (infinite batch)
                     if self.file_batches is None:
-                        self.filter_filenames = continuous_files
-                        print(f"   ♾️ Infinite mode: will process all {len(continuous_files)} continuous files")
-                        print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
-                        print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                        print(f"   ♾️ Infinite mode: will process all {len(chosen_files)} continuous files")
                     else:
-                        # Fetch exactly n_files for processing, but only from continuous chunk
-                        self.filter_filenames = continuous_files[: self.n_files]
-                        print(f"   📦 Batch mode: will process {len(self.filter_filenames)} files from continuous chunk (limit: {self.n_files})")
+                        print(f"   📦 Batch mode: will process exactly {len(chosen_files)} continuous files (limit: {self.n_files})")
                         print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
                         print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
                         
-                        # Check if we have enough files
-                        if len(self.filter_filenames) < self.n_files:
-                            print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
-                            print(f"   ⚠️ This may result in incomplete processing")
+                    if self.file_batches is not None and len(chosen_files) < self.n_files:
+                        print(f"   ⚠️ Warning: Only {len(chosen_files)} continuous files available, need {self.n_files}")
+                        print(f"   ⚠️ This may result in incomplete processing")
                 else:
                     print(f"   ⚠️ No continuous chunks found in newer files")
                     self.filter_filenames = []
@@ -207,11 +372,18 @@ class FFT:
         print(f"   ✅ Selected {len(self.filter_filenames)} files for processing")
 
     def extract_timestamp_for_sorting(self, filename):
-        """Extract timestamp from filename for sorting purposes"""
+        """
+        Extract timestamp from filename for sorting purposes.
+        
+        Note: The timestamp in filename is in UTC+0 timezone.
+        For time jump detection and processing, use extract_timestamp_with_time_jump_detection()
+        which handles timezone conversion properly.
+        """
         try:
             pattern = r'(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})'
             match = re.search(pattern, filename)
             if match:
+                # This returns UTC time (as stored in filename)
                 return datetime.strptime(match.group(1), '%Y-%m-%d_%H-%M-%S')
             else:
                 # Fallback: return a very old date for files without timestamps
@@ -219,6 +391,79 @@ class FFT:
         except Exception:
             # Fallback: return a very old date for files with invalid timestamps
             return datetime.min
+
+    def extract_timestamp_with_time_jump_detection(self, filename, file_path=None, context_files=None):
+        """
+        Time jump detection: Check if filename(UTC) vs file_mod_time(local) ≈ 7-8 hours
+        """
+        try:
+            filename_utc = self.extract_timestamp_for_sorting(filename)
+            
+            if not file_path:
+                return filename_utc + timedelta(hours=7)
+            
+            try:
+                file_stat = os.stat(file_path)
+                file_mod_time = datetime.fromtimestamp(file_stat.st_mtime)
+            except:
+                return filename_utc + timedelta(hours=7)
+            
+            # Check time difference
+            diff_hours = (file_mod_time - filename_utc).total_seconds() / 3600
+            
+            if 6.5 <= diff_hours <= 8.5:
+                # Normal: 7-8h difference, use filename + 7h
+                print(f"   ✅ Normal {filename}: {diff_hours:.1f}h")
+                return filename_utc + timedelta(hours=7)
+            else:
+                # Time jump: use file modification time
+                print(f"   ⚠️ Time jump {filename}: {diff_hours:.1f}h → using file mod time")
+                return file_mod_time
+                
+        except Exception as e:
+            print(f"   ⚠️ Error {filename}: {e}")
+            return self.extract_timestamp_for_sorting(filename) + timedelta(hours=7)
+
+    def detect_and_correct_time_jumps(self, files, file_dir=None):
+        """
+        Simple time jump detection: Use individual file analysis
+        """
+        if not files:
+            return {}
+        
+        corrected_timestamps = {}
+        
+        for filename in files:
+            file_path = os.path.join(file_dir, filename) if file_dir else None
+            corrected_timestamps[filename] = self.extract_timestamp_with_time_jump_detection(filename, file_path)
+        
+        return corrected_timestamps
+    
+
+
+    def analyze_time_jumps_in_directory(self, directory_path):
+        """
+        Simple directory analysis for time jumps
+        """
+        if not os.path.exists(directory_path):
+            return {}
+        
+        csv_files = [f for f in os.listdir(directory_path) if f.endswith('.csv')]
+        if not csv_files:
+            return {}
+        
+        corrected_timestamps = self.detect_and_correct_time_jumps(csv_files, directory_path)
+        
+        # Count time jumps
+        time_jumps = 0
+        for filename in csv_files:
+            original = self.extract_timestamp_for_sorting(filename)
+            corrected = corrected_timestamps.get(filename, original)
+            if original != corrected:
+                time_jumps += 1
+        
+        print(f"📊 {len(csv_files)} files analyzed, {time_jumps} time jumps detected")
+        return {'total_files': len(csv_files), 'time_jumps': time_jumps}
 
     def find_file_index(self, sorted_files, target_file):
         """Find the index of a file in the sorted list using binary search"""
@@ -295,154 +540,287 @@ class FFT:
         # Store original directory for later use
         original_directory = directory
         
-        # Get files from current directory first
-        print(f"📂 Getting file list from current directory: {directory}")
+        # Search both current directory and parent directory for comprehensive data
+        print(f"📂 Searching for files in current and parent directories...")
+        
+        # Get files from current directory
+        print(f"   📂 Current directory: {directory}")
         ftp.cwd(directory)
         current_files = ftp.nlst()
         print(f"   📋 Found {len(current_files)} files in current directory")
         
-        # Set initial files list to current directory files
-        self.files = current_files
-        
-        # Check tracking file to determine which files to download
-        self.file_check()  # This must set self.filter_filenames
-        
-        # Get reference file for parent directory search
-        reference_file = None
-        if self.filter_filenames:
-            # Use the last file in filter_filenames as reference
-            reference_file = os.path.split(self.filter_filenames[-1])[-1]
-            print(f"   📍 Using last file as reference: {reference_file}")
-        else:
-            # If filter_filenames is empty, read from tracking.txt
-            tracking_path = self.in_dir + "tracking.txt"
-            if os.path.exists(tracking_path):
-                with open(tracking_path, "r") as f:
-                    reference_file = f.readline().strip()
-                    if reference_file:
-                        print(f"   📍 Using tracking file as reference: {reference_file}")
-        
-        # Now check if we need more files to complete n_files
-        files_needed = self.n_files - len(self.filter_filenames)
-        
-        # If we need more files, try parent directory
-        if files_needed > 0 and reference_file:
-            try:
-                parent_dir = '/' + directory.split("/")[0] + '/'
-                print(f"📂 Checking parent directory: {parent_dir} for additional {files_needed} files")
-                
-                # Temporarily change to parent directory
-                ftp.cwd(parent_dir)
-                all_parent_files = ftp.nlst()
-                
-                # Filter files that are in the parent directory but not in current directory
-                # and match the same file pattern as current files
-                if current_files:
-                    # Get file pattern from current files (assuming they have similar naming)
-                    sample_file = current_files[0]
-                    # Extract pattern (e.g., "Logger1__0_" from "Logger1__0_2024-01-01_12-00-00_000001.csv")
-                    pattern_parts = sample_file.split("_")
-                    if len(pattern_parts) >= 3:
-                        pattern = "_".join(pattern_parts[:3]) + "_"  # e.g., "Logger1__0_"
-                        
-                        # Find files in parent directory that match the pattern but are not in current directory
-                        # and are newer than the reference file
-                        parent_files = []
-                        # Convert current_files to set for O(1) lookup
-                        current_files_set = set(current_files)
-                        
-                        # Filter and sort parent files by timestamp for efficient searching
-                        matching_parent_files = [f for f in all_parent_files if f.startswith(pattern)]
-                        sorted_parent_files = sorted(matching_parent_files, key=lambda x: self.extract_timestamp_for_sorting(x))
-                        
-                        # Find the index of the reference file in the sorted parent files
-                        reference_index = self.find_file_index(sorted_parent_files, reference_file)
-                        
-                        if reference_index is not None:
-                            # Get all files after the reference file (more efficient than looping)
-                            newer_parent_files = sorted_parent_files[reference_index + 1:]
-                            
-                            # Filter out files that are already in current directory
-                            for file in newer_parent_files:
-                                if file not in current_files_set:
-                                    parent_files.append(file)
-                                    if len(parent_files) >= files_needed:
-                                        break
-                        else:
-                            # Fallback: if reference file not found, use the old method
-                            print(f"   ⚠️ Reference file {reference_file} not found in parent directory, using fallback search")
-                            for file in sorted_parent_files:
-                                if (file not in current_files_set and 
-                                    self.is_file_newer(file, reference_file)):
-                                    parent_files.append(file)
-                                    if len(parent_files) >= files_needed:
-                                        break
-                        
-                        print(f"   📋 Found {len(parent_files)} additional files in parent directory")
-                        
-                        # Add parent files to the total files list
-                        self.filter_filenames.extend([self.in_dir + "data/" + f for f in parent_files])
-                        print(f"   📋 Total files available: {len(self.filter_filenames)} (current: {len(current_files)}, parent: {len(parent_files)})")
-                        
-                        # Re-check continuity for the combined file list
-                        print(f"   🔍 Re-checking continuity for combined file list...")
-                        combined_filenames = [os.path.basename(f) for f in self.filter_filenames]
-                        continuous_chunks = self.check_continuous_intervals(combined_filenames)
-                        
-                        if continuous_chunks:
-                            # Use the largest continuous chunk from the combined list
-                            largest_chunk = max(continuous_chunks, key=len)
-                            self.filter_filenames = [self.in_dir + "data/" + f for f in largest_chunk]
-                            
-                            # Calculate time span for the selected chunk
-                            chunk_start = self.extract_timestamp_for_sorting(largest_chunk[0])
-                            chunk_end = self.extract_timestamp_for_sorting(largest_chunk[-1])
-                            chunk_duration = (chunk_end - chunk_start).total_seconds()
-                            
-                            print(f"   ✅ Selected largest continuous chunk from combined list: {len(self.filter_filenames)} files")
-                            print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
-                            print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
-                            
-                            # Check if we have enough files
-                            if len(self.filter_filenames) < self.n_files:
-                                print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
-                                print(f"   ⚠️ This may result in incomplete processing")
-                        else:
-                            print(f"   ⚠️ No continuous chunks found in combined file list")
-                            self.filter_filenames = []
-                
-            except Exception as e:
-                print(f"   ⚠️ Error accessing parent directory: {e}")
-                # Return to original directory if there was an error
+        # Get files from parent directory for historical data
+        parent_files = []
+        try:
+            # More robust parent directory detection
+            # Handle different directory structures like "ACC_RM2/data/2024-01-01" or "data/2024-01-01"
+            directory_parts = directory.strip('/').split('/')
+            
+            if len(directory_parts) > 1:
+                # If directory is like "ACC_RM2/data/2024-01-01", try "ACC_RM2/data"
+                parent_dir = '/' + '/'.join(directory_parts[:-1]) + '/'
+            else:
+                # If directory is like "2024-01-01", try root "/"
+                parent_dir = '/'
+            
+            print(f"   📂 Attempting parent directory: {parent_dir}")
+            ftp.cwd(parent_dir)
+            all_parent_files = ftp.nlst()
+            print(f"   ✅ Successfully accessed parent directory: {parent_dir}")
+            
+            # Filter parent files that match the same pattern as current files
+            if current_files:
+                sample_file = current_files[0]
+                pattern_parts = sample_file.split("_")
+                if len(pattern_parts) >= 3:
+                    pattern = "_".join(pattern_parts[:3]) + "_"
+                    
+                    # Get matching files from parent that aren't in current directory
+                    current_files_set = set(current_files)
+                    matching_parent_files = [f for f in all_parent_files 
+                                           if f.startswith(pattern) and f.endswith('.csv') 
+                                           and f not in current_files_set]
+                    parent_files = sorted(matching_parent_files, 
+                                        key=lambda x: self.extract_timestamp_for_sorting(x))
+                    
+            print(f"   📋 Found {len(parent_files)} additional files in parent directory")
+        except Exception as e:
+            print(f"   ⚠️ Could not access parent directory {parent_dir}: {e}")
+            
+            # Fallback: try different parent directory structures
+            fallback_dirs = []
+            if len(directory_parts) >= 2:
+                # Try going up two levels: "ACC_RM2/data/2024-01-01" -> "ACC_RM2"
+                fallback_dirs.append('/' + directory_parts[0] + '/')
+            if len(directory_parts) >= 3:
+                # Try different combinations
+                fallback_dirs.append('/' + '/'.join(directory_parts[:-2]) + '/')
+            
+            for fallback_dir in fallback_dirs:
                 try:
-                    ftp.cwd(original_directory)
-                except:
-                    pass
+                    print(f"   🔄 Trying fallback parent directory: {fallback_dir}")
+                    ftp.cwd(fallback_dir)
+                    all_parent_files = ftp.nlst()
+                    print(f"   ✅ Successfully accessed fallback directory: {fallback_dir}")
+                    
+                    # Filter parent files that match the same pattern as current files
+                    if current_files:
+                        sample_file = current_files[0]
+                        pattern_parts = sample_file.split("_")
+                        if len(pattern_parts) >= 3:
+                            pattern = "_".join(pattern_parts[:3]) + "_"
+                            
+                            # Get matching files from parent that aren't in current directory
+                            current_files_set = set(current_files)
+                            matching_parent_files = [f for f in all_parent_files 
+                                                   if f.startswith(pattern) and f.endswith('.csv') 
+                                                   and f not in current_files_set]
+                            parent_files = sorted(matching_parent_files, 
+                                                key=lambda x: self.extract_timestamp_for_sorting(x))
+                            print(f"   📋 Found {len(parent_files)} additional files in fallback directory")
+                    break
+                except Exception as fallback_e:
+                    print(f"   ⚠️ Fallback directory {fallback_dir} also failed: {fallback_e}")
+                    continue
+            
+            if not parent_files:
+                print(f"   ℹ️ No parent directory accessible, proceeding with current directory files only")
+        
+        # Combine all available files for comprehensive analysis
+        all_available_files = current_files + parent_files
+        print(f"   📋 Total available files: {len(all_available_files)} (current: {len(current_files)}, parent: {len(parent_files)})")
+        
+        # Get file modification times from both directories
+        print(f"   🕒 Getting file modification times from both directories...")
+        remote_file_times = {}
+        timezone_offset_hours = 7
+        
+        # Helper function to get modification times from current directory
+        def get_mod_times_from_directory(dir_path, file_list):
+            times = {}
+            try:
+                # Ensure we can access the directory first
+                print(f"   🕒 Attempting to access directory: {dir_path}")
+                
+                # Clean up directory path for FTP
+                clean_dir_path = dir_path.strip('/')
+                if clean_dir_path:
+                    ftp.cwd('/' + clean_dir_path)
+                else:
+                    ftp.cwd('/')
+                
+                list_output = []
+                ftp.retrlines('LIST', list_output.append)
+                print(f"   📋 Retrieved LIST output for {len(list_output)} entries from {dir_path}")
+                
+                if not list_output:
+                    print(f"   ⚠️ No LIST output received from {dir_path}")
+                    return times
+                
+                parsed_count = 0
+                for line in list_output:
+                    try:
+                        parts = line.split()
+                        if len(parts) < 4:  # DOS format needs minimum 4 parts, Unix needs 8+
+                            continue
+                        
+                        filename = parts[-1]
+                        if not filename.endswith('.csv') or filename not in file_list:
+                            continue
+                        
+                        # Parse modification time - handle both Unix and DOS formats
+                        mod_time = None
+                        
+                        # DOS/Windows format: "07-22-25  02:54AM                52066 filename.csv"
+                        if len(parts) >= 4 and parts[0].count('-') == 2 and ('AM' in parts[1] or 'PM' in parts[1]):
+                            try:
+                                date_part = parts[0]  # "07-22-25"
+                                time_part = parts[1]  # "02:54AM"
+                                
+                                # Parse date (MM-DD-YY format)
+                                month, day, year = map(int, date_part.split('-'))
+                                year = 2000 + year if year < 50 else 1900 + year  # Handle 2-digit year
+                                
+                                # Parse time (HH:MMAM/PM format)
+                                time_str = time_part[:-2]  # Remove AM/PM
+                                am_pm = time_part[-2:]
+                                hour, minute = map(int, time_str.split(':'))
+                                
+                                if am_pm == 'PM' and hour != 12:
+                                    hour += 12
+                                elif am_pm == 'AM' and hour == 12:
+                                    hour = 0
+                                
+                                mod_time = datetime(year, month, day, hour, minute)
+                                
+                            except Exception as e:
+                                print(f"   ⚠️ Error parsing DOS format time for {filename}: {e}")
+                        
+                        # Unix-style format: "-rw-r--r-- 1 user group 1234 Jul 22 14:30 filename.csv"
+                        elif len(parts) >= 9:
+                            try:
+                                month_str = parts[5]
+                                day_str = parts[6]
+                                time_or_year = parts[7]
+                                
+                                month_names = {
+                                    'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
+                                    'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
+                                }
+                                
+                                if month_str in month_names:
+                                    month = month_names[month_str]
+                                    day = int(day_str)
+                                    
+                                    if ':' in time_or_year:
+                                        hour, minute = map(int, time_or_year.split(':'))
+                                        year = datetime.now().year
+                                        mod_time = datetime(year, month, day, hour, minute)
+                                    else:
+                                        year = int(time_or_year)
+                                        mod_time = datetime(year, month, day, 12, 0)
+                                        
+                            except Exception as e:
+                                print(f"   ⚠️ Error parsing Unix format time for {filename}: {e}")
+                        
+                        # If we successfully parsed a modification time, store it
+                        if mod_time:
+                            times[filename] = mod_time
+                                
+                        parsed_count += 1
+                    except Exception:
+                        continue
+                
+                print(f"   ✅ Parsed {parsed_count} modification times from {dir_path}")
+            except Exception as e:
+                print(f"   ⚠️ Error getting modification times from {dir_path}: {e}")
+                print(f"   🔍 Error details: {type(e).__name__}: {str(e)}")
+                # Try to continue without modification times for this directory
+                print(f"   ⏭️ Continuing without modification times from {dir_path}")
+            
+            return times
+        
+        # Get modification times from current directory (optional, won't block if fails)
+        try:
+            current_times = get_mod_times_from_directory(directory, current_files)
+            remote_file_times.update(current_times)
+            print(f"   ✅ Retrieved {len(current_times)} modification times from current directory")
+        except Exception as e:
+            print(f"   ⚠️ Failed to get modification times from current directory: {e}")
+            print(f"   ⏭️ Continuing without current directory modification times")
+        
+        # Get modification times from parent directory (optional, won't block if fails)
+        if parent_files:
+            try:
+                # Use the same robust parent directory logic as above
+                directory_parts = directory.strip('/').split('/')
+                if len(directory_parts) > 1:
+                    parent_dir_for_times = '/'.join(directory_parts[:-1])
+                else:
+                    parent_dir_for_times = ''
+                
+                parent_times = get_mod_times_from_directory(parent_dir_for_times, parent_files)
+                remote_file_times.update(parent_times)
+                print(f"   ✅ Retrieved {len(parent_times)} modification times from parent directory")
+            except Exception as e:
+                print(f"   ⚠️ Failed to get modification times from parent directory: {e}")
+                print(f"   ⏭️ Continuing without parent directory modification times")
 
-        # Final continuity check before downloading
+        print(f"   📋 Total retrieved modification times for {len(remote_file_times)} files")
+        if len(remote_file_times) == 0:
+            print(f"   ℹ️ No modification times retrieved - time jump detection will use fallback method")
+        
+        # Set files list to all available files (current + parent) for comprehensive analysis
+        self.files = all_available_files
+        self.remote_file_times = remote_file_times
+        
+        # Store directory info for download logic
+        self.current_files = current_files
+        self.parent_files = parent_files
+        
+        # Check download tracking file to determine which files to download
+        self.file_check(use_download_tracking=True)  # This must set self.filter_filenames
+        
+
+
+        # Final continuity check with time jump detection before downloading
         if len(self.filter_filenames) > 0:
-            print(f"🔍 Final continuity check before downloading...")
+            print(f"🔍 Final continuity check with time jump detection before downloading...")
             final_filenames = [os.path.basename(f) for f in self.filter_filenames]
-            final_continuous_chunks = self.check_continuous_intervals(final_filenames)
+            
+            # Apply time jump detection to final file list
+            corrected_timestamps = self.detect_and_correct_time_jumps(final_filenames, file_dir=None)
+            
+            # Check continuous intervals using corrected timestamps
+            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
             
             if final_continuous_chunks:
-                # Use the largest continuous chunk for final download
-                largest_final_chunk = max(final_continuous_chunks, key=len)
-                self.filter_filenames = [self.in_dir + "data/" + f for f in largest_final_chunk]
+                # Ensure we get exactly n_files continuous files for processing
+                continuous_chunk = self.select_continuous_n_files(final_continuous_chunks)
+                
+                if continuous_chunk:
+                    self.filter_filenames = [self.in_dir + "raw/" + f for f in continuous_chunk]
                 
                 # Calculate time span for the final selected chunk
-                final_chunk_start = self.extract_timestamp_for_sorting(largest_final_chunk[0])
-                final_chunk_end = self.extract_timestamp_for_sorting(largest_final_chunk[-1])
+                    final_chunk_start = self.extract_timestamp_for_sorting(continuous_chunk[0])
+                    final_chunk_end = self.extract_timestamp_for_sorting(continuous_chunk[-1])
                 final_chunk_duration = (final_chunk_end - final_chunk_start).total_seconds()
                 
                 print(f"✅ Final selection: {len(self.filter_filenames)} continuous files for download")
                 print(f"   Time span: {final_chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {final_chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
                 print(f"   Duration: {final_chunk_duration:.0f} seconds ({final_chunk_duration/60:.1f} minutes)")
                 
-                # Check if we have enough files for optimal processing
-                if len(self.filter_filenames) < self.n_files:
-                    print(f"⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
-                    print(f"   This may result in incomplete 15-minute interval processing")
+                # Guarantee exactly n_files in batch mode
+                if self.file_batches is not None:
+                    if len(self.filter_filenames) == self.n_files:
+                        print(f"✅ Perfect: Selected exactly {self.n_files} continuous files")
+                    elif len(self.filter_filenames) < self.n_files:
+                        print(f"⚠️ Warning: Only {len(self.filter_filenames)} continuous files available, need {self.n_files}")
+                        print(f"   Skipping this batch to maintain n_files consistency")
+                        self.filter_filenames = []
+                else:
+                    print(f"⚠️ No suitable continuous chunk found for n_files requirement")
+                    self.filter_filenames = []
             else:
                 print(f"⚠️ No continuous chunks found in final check - no files to download")
                 self.filter_filenames = []
@@ -455,26 +833,49 @@ class FFT:
                 print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
                 
                 # Determine which directory the file is in
-                if remote_filename in current_files:
+                if hasattr(self, 'current_files') and remote_filename in self.current_files:
                     # File is in current directory
                     ftp.cwd('/' + original_directory)
-                else:
+                elif hasattr(self, 'parent_files') and remote_filename in self.parent_files:
                     # File is in parent directory
                     parent_dir = '/' + original_directory.split("/")[0] + '/'
                     ftp.cwd(parent_dir)
+                else:
+                    # Fallback: try current directory first
+                    ftp.cwd('/' + original_directory)
                 
                 with open(filename, "wb") as f:
                     ftp.retrbinary(f"RETR {remote_filename}", f.write)
             
-            # Update tracking file with the last processed file
+            # Update download tracking file with the last downloaded file from the continuous portion
+            # This ensures next download run continues from the correct position
             last_file = os.path.split(self.filter_filenames[-1])[-1]
-            print(f"📝 Updating tracking file with: {last_file}")
-            with open(self.in_dir + "/tracking.txt", "w") as f:
+            print(f"📝 Updating download tracking file with last continuous file: {last_file}")
+            
+            # Verify this file was actually processed continuously
+            final_filenames = [os.path.basename(f) for f in self.filter_filenames]
+            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
+            
+            if final_continuous_chunks:
+                # Find which chunk contains our last file and use the actual last file from that chunk
+                for chunk in final_continuous_chunks:
+                    if last_file in chunk:
+                        # Find the position of last_file in the chunk and use that as the tracking point
+                        chunk_last_file = chunk[chunk.index(last_file)]
+                        print(f"   ✅ Confirmed last continuous file: {chunk_last_file}")
+                        with open(self.in_dir + "/download_tracking.txt", "w") as f:
+                            f.write(f"{chunk_last_file}\n")
+                            f.close()
+                        break
+            else:
+                # Fallback to the original behavior if no continuous chunks found
+                print(f"   ⚠️ No continuous chunks found, using last file as fallback: {last_file}")
+            with open(self.in_dir + "/download_tracking.txt", "w") as f:
                 f.write(f"{last_file}\n")
                 f.close()
             
             ftp.quit()
-            print(f"✅ Downloaded {len(self.filter_filenames)} continuous file(s) to 'data/' folder.")
+            print(f"✅ Downloaded {len(self.filter_filenames)} continuous file(s) to 'raw/' folder.")
             
             # Check if we have enough files for optimal processing
             if len(self.filter_filenames) < self.n_files:
@@ -505,15 +906,27 @@ class FFT:
                     f"Preserving {len(existing_files)} existing segment files in {segment_dir}"
                 )
 
-        # Merge all downloaded files into one segment
+        # Process downloaded files into properly sized segments
         if self.filter_filenames:
             segment_files = self.filter_filenames
             print(
                 f"Processing segment with {len(segment_files)} files: {segment_files[0]} to {segment_files[-1]}"
             )
+            
+            # Analyze column compatibility before merging
+            if len(segment_files) > 1:
+                column_analysis = self.analyze_column_compatibility(segment_files)
+                if not column_analysis.get('is_uniform', True):
+                    print(f"   ⚠️ Mixed column structures detected - will align columns during merge")
+                    print(f"   📊 Common columns: {len(column_analysis.get('common_columns', set()))}")
+                    print(f"   📊 Total unique columns: {len(column_analysis.get('all_columns', set()))}")
 
-            # Read and concatenate the files in the current segment
+            # Read and concatenate the files in the current segment with robust column handling
             segment_data_list = []
+            all_columns = set()  # Track all unique columns across files
+            
+            print(f"   📋 Reading {len(segment_files)} files and analyzing column structures...")
+            
             for file in segment_files:
                 try:
                     # Load CSV file, skip first header row, and drop the unit row
@@ -522,15 +935,87 @@ class FFT:
                         data = data.drop(index="[%Y-%m-%d %H:%M:%S]")
                     except:
                         data = data.drop(index='["%Y-%m-%d %H:%M:%S"]')
+                    
+                    # Track columns for this file
+                    file_columns = set(data.columns)
+                    all_columns.update(file_columns)
+                    
+                    print(f"   📄 {os.path.basename(file)}: {len(file_columns)} columns")
                     segment_data_list.append(data)
+                    
                 except Exception as e:
-                    print(f"Error reading file {file}: {e}")
+                    print(f"   ❌ Error reading file {file}: {e}")
                     continue  # Skip to the next file if there's an error
 
             if segment_data_list:  # Only process if there's data to concatenate
-                concatenated_segment = pd.concat(segment_data_list)
+                print(f"   🔗 Merging files with robust column alignment...")
+                print(f"   📊 Total unique columns across all files: {len(all_columns)}")
+                
+                # Align all DataFrames to have the same columns before concatenation
+                aligned_data_list = []
+                for i, data in enumerate(segment_data_list):
+                    # Add missing columns with NaN values
+                    missing_columns = all_columns - set(data.columns)
+                    if missing_columns:
+                        print(f"   ➕ File {i+1}: Adding {len(missing_columns)} missing columns")
+                        for col in missing_columns:
+                            data[col] = np.nan
+                    
+                    # Reorder columns to match consistent order
+                    data = data.reindex(columns=sorted(all_columns))
+                    aligned_data_list.append(data)
+                
+                # Now concatenate with aligned columns
+                concatenated_segment = pd.concat(aligned_data_list, ignore_index=False, sort=False)
+                print(f"   ✅ Successfully merged {len(segment_data_list)} files into {len(concatenated_segment)} records")
+                print(f"   📋 Final dataset has {len(concatenated_segment.columns)} columns")
                 if time_shift:
                     concatenated_segment.index = pd.to_datetime(concatenated_segment.index, format="%Y-%m-%d %H:%M:%S") + pd.Timedelta(hours=time_shift["hour"], minutes=time_shift["minute"], seconds=time_shift["second"])
+
+                # Check if this is a large dataset that should be split into time-based segments
+                # Calculate the time span of the data
+                data_start = concatenated_segment.index.min()
+                data_end = concatenated_segment.index.max()
+                data_duration_hours = (data_end - data_start).total_seconds() / 3600
+                
+                # If data spans more than 2 hours, split into 15-minute segments
+                if data_duration_hours > 2.0:
+                    print(f"   📊 Large dataset detected ({data_duration_hours:.1f} hours), splitting into 15-minute segments")
+                    
+                    # Create time-based segments
+                    time_segments = self.create_time_based_segments(concatenated_segment, segment_duration_minutes=15)
+                    
+                    if time_segments:
+                        print(f"   📋 Created {len(time_segments)} time-based segments")
+                        
+                        # Save each segment as a separate file
+                        for i, (segment_start, segment_end, segment_data) in enumerate(time_segments):
+                            # Create filename based on segment end time
+                            segment_end_str = segment_end.strftime("%Y-%m-%d_%H-%M-%S")
+                            output_filename = f"{segment_end_str}.csv"
+                            output_filepath = os.path.join(self.in_dir + "segment", output_filename)
+                            
+                            # Save segment
+                            segment_data.to_csv(output_filepath, index=True)
+                            segment_duration = (segment_end - segment_start).total_seconds() / 60
+                            print(f"   💾 Saved segment {i+1}/{len(time_segments)}: {segment_duration:.1f} minutes, {len(segment_data)} records")
+                        
+                        # Use the last segment's end time for tracking
+                        last_segment_end = time_segments[-1][1]
+                        end_time = last_segment_end.strftime("%Y-%m-%d_%H-%M-%S")
+                        start_time = time_segments[0][0].strftime("%Y-%m-%d_%H-%M-%S")
+                    else:
+                        print(f"   ⚠️ No valid time segments created, saving as single file")
+                        # Fall back to single file approach
+                        end_time = data_end.strftime("%Y-%m-%d_%H-%M-%S")
+                        start_time = data_start.strftime("%Y-%m-%d_%H-%M-%S")
+                        output_filename = f"{end_time}.csv"
+                        output_filepath = os.path.join(self.in_dir + "segment", output_filename)
+                        concatenated_segment.to_csv(output_filepath, index=True)
+                        print(f"Saved segment to {output_filepath}")
+                else:
+                    # For smaller datasets, save as single file (original behavior)
+                    print(f"   📊 Small dataset ({data_duration_hours:.1f} hours), saving as single segment")
 
                 # Extract timestamps from the first and last rows of the segment
                 try:
@@ -556,20 +1041,740 @@ class FFT:
                 concatenated_segment.to_csv(output_filepath, index=True)
                 print(f"Saved segment to {output_filepath}")
                 
-                # Update tracking file with the last processed file in this segment
-                with open(self.in_dir + "/tracking.txt", "w") as f:
-                    f.write(f"{os.path.split(segment_files[-1])[-1]}\n")
-                    f.close()
+                # Process tracking will be updated after successful FFT computation
             else:
                 print(
                     f"No valid data found for segment starting with {segment_files[0]}."
                 )
 
-            # Clean up downloaded files
-            for file in self.filter_filenames:
-                os.unlink(file)
+            # Keep downloaded files in raw folder for future analysis
+            print(f"💾 Keeping {len(self.filter_filenames)} processed files in raw folder")
 
             return start_time, end_time
+
+    def create_time_based_segments(self, data, segment_duration_minutes=15):
+        """
+        Split concatenated data into time-based segments.
+        
+        Args:
+            data: pandas DataFrame with datetime index
+            segment_duration_minutes: Duration of each segment in minutes (default: 15)
+            
+        Returns:
+            list: List of (start_time, end_time, segment_data) tuples
+        """
+        if data.empty:
+            return []
+        
+        # Ensure index is datetime
+        if not isinstance(data.index, pd.DatetimeIndex):
+            data.index = pd.to_datetime(data.index)
+        
+        # Calculate segment boundaries
+        start_time = data.index.min()
+        end_time = data.index.max()
+        
+        # Create time intervals
+        time_intervals = pd.date_range(
+            start=start_time.replace(minute=0, second=0, microsecond=0),  # Start at hour boundary
+            end=end_time,
+            freq=f'{segment_duration_minutes}T'  # 15-minute intervals
+        )
+        
+        segments = []
+        
+        # Create segments for each time interval
+        for i in range(len(time_intervals) - 1):
+            interval_start = time_intervals[i]
+            interval_end = time_intervals[i + 1]
+            
+            # Filter data for this time interval
+            segment_data = data[(data.index >= interval_start) & (data.index < interval_end)]
+            
+            if not segment_data.empty:
+                segments.append((interval_start, interval_end, segment_data))
+        
+        return segments
+
+    def process_files_in_chunks(self, all_files, chunk_size=None):
+        """
+        Process files in chunks based on file count or time intervals.
+        
+        Args:
+            all_files: List of all file paths to process
+            chunk_size: Number of files per chunk (if None, uses self.n_files)
+            
+        Returns:
+            list: List of file chunks, where each chunk is a list of file paths
+        """
+        if not all_files:
+            return []
+        
+        if chunk_size is None:
+            chunk_size = self.n_files
+        
+        # Sort files by timestamp
+        sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(os.path.basename(x)))
+        
+        # Create chunks
+        chunks = []
+        for i in range(0, len(sorted_files), chunk_size):
+            chunk = sorted_files[i:i + chunk_size]
+            if chunk:  # Only add non-empty chunks
+                chunks.append(chunk)
+        
+        return chunks
+
+    def select_continuous_n_files(self, continuous_chunks):
+        """
+        Select exactly n_files from continuous chunks, prioritizing the earliest chunk
+        that can satisfy the requirement.
+        
+        Args:
+            continuous_chunks: List of continuous file chunks
+            
+        Returns:
+            list: Selected continuous files (exactly n_files if possible)
+        """
+        if not continuous_chunks:
+            return []
+        
+        # Sort chunks by earliest timestamp
+        sorted_chunks = sorted(continuous_chunks, key=lambda x: self.extract_timestamp_for_sorting(x[0]))
+        
+        # In infinite mode, return the largest chunk
+        if self.file_batches is None:
+            largest_chunk = max(sorted_chunks, key=len)
+            print(f"   ♾️ Infinite mode: selected chunk with {len(largest_chunk)} files")
+            return largest_chunk
+        
+        # In batch mode, find the earliest chunk with at least n_files
+        for chunk in sorted_chunks:
+            if len(chunk) >= self.n_files:
+                selected_chunk = chunk[:self.n_files]  # Take exactly n_files
+                print(f"   📦 Batch mode: selected exactly {len(selected_chunk)} files from chunk with {len(chunk)} files")
+                return selected_chunk
+        
+        # If no chunk has n_files, return None to skip this batch
+        max_available = max(len(chunk) for chunk in sorted_chunks)
+        print(f"   ⚠️ No chunk has {self.n_files} files (max available: {max_available})")
+        return None
+
+    def download_all_raw_data(self, credentials, raw_dir="raw", max_files_per_hour=None):
+        """
+        Download all available data and organize it into folder structure by date and hour.
+        
+        Args:
+            credentials: FTP connection credentials [host, port, user, passwd, directory]
+            raw_dir: Base directory for raw data storage (default: "raw")
+            max_files_per_hour: Optional limit on files per hour folder (for testing)
+            
+        Returns:
+            dict: Summary of download results
+        """
+        host, port, user, passwd, directory = credentials
+        
+        print(f"🌐 Starting bulk raw data download...")
+        print(f"📂 Raw data will be organized in: {raw_dir}/")
+        
+        # Create base raw directory
+        os.makedirs(raw_dir, exist_ok=True)
+        
+        # Connect to FTP
+        print(f"🔌 Connecting to FTP server: {host}:{port}")
+        ftp = FTP()
+        ftp.connect(host, int(port))
+        ftp.login(user=user, passwd=passwd)
+        
+        download_stats = {
+            'total_files_found': 0,
+            'total_files_downloaded': 0,
+            'folders_created': 0,
+            'hours_processed': set(),
+            'errors': [],
+            'skipped_existing': 0
+        }
+        
+        try:
+            # Get all available files from current and parent directories
+            print(f"📋 Scanning for all available files...")
+            
+            # Get files from current directory
+            print(f"   📂 Scanning current directory: {directory}")
+            ftp.cwd(directory)
+            current_files = ftp.nlst()
+            all_files = [f for f in current_files if f.endswith('.csv')]
+            print(f"   📋 Found {len(all_files)} CSV files in current directory")
+            
+            # Get files from parent directory for historical data
+            parent_files = []
+            try:
+                directory_parts = directory.strip('/').split('/')
+                if len(directory_parts) > 1:
+                    parent_dir = '/'.join(directory_parts[:-1])
+                else:
+                    parent_dir = ''
+                
+                print(f"   📂 Scanning parent directory: {parent_dir}")
+                if parent_dir:
+                    ftp.cwd('/' + parent_dir)
+                else:
+                    ftp.cwd('/')
+                    
+                all_parent_files = ftp.nlst()
+                
+                # Filter parent files that match the same pattern as current files
+                if current_files:
+                    sample_file = current_files[0]
+                    pattern_parts = sample_file.split("_")
+                    if len(pattern_parts) >= 3:
+                        pattern = "_".join(pattern_parts[:3]) + "_"
+                        
+                        # Get matching files from parent that aren't in current directory
+                        current_files_set = set(current_files)
+                        matching_parent_files = [f for f in all_parent_files 
+                                               if f.startswith(pattern) and f.endswith('.csv') 
+                                               and f not in current_files_set]
+                        parent_files = matching_parent_files
+                        all_files.extend(parent_files)
+                        
+                print(f"   📋 Found {len(parent_files)} additional CSV files in parent directory")
+            except Exception as e:
+                print(f"   ⚠️ Could not access parent directory: {e}")
+            
+            download_stats['total_files_found'] = len(all_files)
+            print(f"📊 Total files to process: {len(all_files)}")
+            
+            if not all_files:
+                print("❌ No CSV files found to download")
+                return download_stats
+            
+            # Sort files by timestamp for organized processing
+            print(f"🔄 Sorting files by timestamp...")
+            sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+            
+            # Process files and organize by date/hour
+            processed_hours = {}
+            for i, filename in enumerate(sorted_files, 1):
+                try:
+                    # Extract timestamp from filename for folder organization
+                    timestamp = self.extract_timestamp_for_sorting(filename)
+                    if timestamp == datetime.min:
+                        print(f"   ⚠️ Could not parse timestamp from {filename}, skipping")
+                        continue
+                    
+                    # Create folder structure: raw/YYYY/MM/DD/HH
+                    year_dir = os.path.join(raw_dir, f"{timestamp.year:04d}")
+                    month_dir = os.path.join(year_dir, f"{timestamp.month:02d}")
+                    day_dir = os.path.join(month_dir, f"{timestamp.day:02d}")
+                    hour_dir = os.path.join(day_dir, f"{timestamp.hour:02d}")
+                    
+                    # Create directories if they don't exist
+                    if not os.path.exists(hour_dir):
+                        os.makedirs(hour_dir, exist_ok=True)
+                        download_stats['folders_created'] += 1
+                        print(f"   📁 Created directory: {hour_dir}")
+                    
+                    # Track processed hours
+                    hour_key = f"{timestamp.year:04d}/{timestamp.month:02d}/{timestamp.day:02d}/{timestamp.hour:02d}"
+                    download_stats['hours_processed'].add(hour_key)
+                    
+                    # Check if file already exists
+                    local_file_path = os.path.join(hour_dir, filename)
+                    if os.path.exists(local_file_path):
+                        download_stats['skipped_existing'] += 1
+                        if i % 100 == 0:  # Progress update every 100 files
+                            print(f"   ⏭️ Progress: {i}/{len(sorted_files)} - Skipped existing: {filename}")
+                        continue
+                    
+                    # Apply max files per hour limit if specified
+                    if max_files_per_hour:
+                        if hour_key not in processed_hours:
+                            processed_hours[hour_key] = 0
+                        if processed_hours[hour_key] >= max_files_per_hour:
+                            continue
+                        processed_hours[hour_key] += 1
+                    
+                    # Determine which directory the file is in and navigate there
+                    if filename in current_files:
+                        # File is in current directory
+                        ftp.cwd('/' + directory)
+                    elif filename in parent_files:
+                        # File is in parent directory
+                        if parent_dir:
+                            ftp.cwd('/' + parent_dir)
+                        else:
+                            ftp.cwd('/')
+                    else:
+                        print(f"   ⚠️ Could not determine location of {filename}")
+                        continue
+                    
+                    # Download the file
+                    print(f"   📥 Downloading {i}/{len(sorted_files)}: {filename} -> {hour_key}/")
+                    with open(local_file_path, "wb") as f:
+                        ftp.retrbinary(f"RETR {filename}", f.write)
+                    
+                    download_stats['total_files_downloaded'] += 1
+                    
+                    # Progress updates
+                    if i % 50 == 0:
+                        print(f"   📊 Progress: {i}/{len(sorted_files)} files processed, {download_stats['total_files_downloaded']} downloaded")
+                    
+                except Exception as e:
+                    error_msg = f"Error processing {filename}: {e}"
+                    download_stats['errors'].append(error_msg)
+                    print(f"   ❌ {error_msg}")
+                    continue
+            
+            # Final statistics
+            print(f"\n✅ Bulk download completed!")
+            print(f"   📊 Total files found: {download_stats['total_files_found']}")
+            print(f"   📥 Files downloaded: {download_stats['total_files_downloaded']}")
+            print(f"   ⏭️ Files skipped (already exist): {download_stats['skipped_existing']}")
+            print(f"   📁 Folders created: {download_stats['folders_created']}")
+            print(f"   🕒 Hours processed: {len(download_stats['hours_processed'])}")
+            print(f"   ❌ Errors: {len(download_stats['errors'])}")
+            
+            if download_stats['errors']:
+                print(f"\n⚠️ Error details:")
+                for error in download_stats['errors'][:10]:  # Show first 10 errors
+                    print(f"   • {error}")
+                if len(download_stats['errors']) > 10:
+                    print(f"   • ... and {len(download_stats['errors']) - 10} more errors")
+            
+        except Exception as e:
+            print(f"❌ Fatal error during bulk download: {e}")
+            download_stats['errors'].append(f"Fatal error: {e}")
+        finally:
+            ftp.quit()
+            print(f"🔌 FTP connection closed")
+        
+        return download_stats
+
+    def fetch_only_mode(self, credentials):
+        """
+        Simplified fetch-only mode: Download files directly without detailed file analysis.
+        Skips LIST commands and modification time retrieval for faster operation.
+        
+        Args:
+            credentials: FTP connection credentials [host, port, user, passwd, directory]
+            
+        Returns:
+            bool: True if files were fetched, False otherwise
+        """
+        print(f"🔽 FETCH-ONLY MODE (Simplified): Fast download without detailed file analysis")
+        
+        host, port, user, passwd, directory = credentials
+        
+        # Connect to FTP
+        print(f"🌐 Connecting to FTP server: {host}:{port}")
+        ftp = FTP()
+        ftp.connect(host, int(port))
+        ftp.login(user=user, passwd=passwd)
+        
+        try:
+            # Get basic file lists with optimized scanning
+            print(f"📂 Getting file lists (optimized)...")
+            
+            # Get files from current directory with timeout and chunking
+            print(f"   📂 Current directory: {directory}")
+            ftp.cwd(directory)
+            
+            # Use faster file listing with timeout
+            print(f"   ⚡ Scanning current directory (this may take a moment for large directories)...")
+            try:
+                # Set a reasonable timeout for large directories
+                original_timeout = ftp.sock.gettimeout() if hasattr(ftp, 'sock') and ftp.sock else None
+                if hasattr(ftp, 'sock') and ftp.sock:
+                    ftp.sock.settimeout(60)  # 60 second timeout
+                
+                all_current_files = ftp.nlst()
+                current_files = [f for f in all_current_files if f.endswith('.csv')]
+                
+                # Restore original timeout
+                if hasattr(ftp, 'sock') and ftp.sock and original_timeout:
+                    ftp.sock.settimeout(original_timeout)
+                    
+                print(f"   📋 Found {len(current_files)} CSV files in current directory (scanned {len(all_current_files)} total files)")
+                
+                # If we have too many files, consider sampling for faster processing
+                if len(current_files) > 10000:
+                    print(f"   ⚡ Large directory detected ({len(current_files)} files), optimizing for speed...")
+                    
+            except Exception as e:
+                print(f"   ⚠️ Error scanning current directory: {e}")
+                current_files = []
+            
+            # Get files from parent directory with optimization
+            parent_files = []
+            try:
+                directory_parts = directory.strip('/').split('/')
+                if len(directory_parts) > 1:
+                    parent_dir = '/'.join(directory_parts[:-1])
+                    print(f"   📂 Parent directory: {parent_dir} (quick scan)")
+                    ftp.cwd('/' + parent_dir)
+                    
+                    # Quick scan with timeout
+                    try:
+                        if hasattr(ftp, 'sock') and ftp.sock:
+                            ftp.sock.settimeout(30)  # Shorter timeout for parent directory
+                        
+                        all_parent_files = ftp.nlst()
+                        
+                        # Filter parent files that match pattern (simplified and faster)
+                        if current_files:
+                            sample_file = current_files[0]
+                            pattern_parts = sample_file.split("_")
+                            if len(pattern_parts) >= 3:
+                                pattern = "_".join(pattern_parts[:3]) + "_"
+                                # Use set for faster lookups
+                                current_files_set = set(current_files)
+                                parent_files = [f for f in all_parent_files 
+                                              if f.startswith(pattern) and f.endswith('.csv') 
+                                              and f not in current_files_set]
+                        
+                        print(f"   📋 Found {len(parent_files)} additional CSV files in parent directory")
+                        
+                    except Exception as e:
+                        print(f"   ⚠️ Parent directory scan timeout or error: {e}")
+                        parent_files = []
+                        
+            except Exception as e:
+                print(f"   ⚠️ Could not access parent directory: {e}")
+            
+            # Combine all files and set for basic file checking
+            all_files = current_files + parent_files
+            self.files = all_files
+            self.current_files = current_files
+            self.parent_files = parent_files
+            
+            print(f"📊 Total files available: {len(all_files)}")
+            
+            # Performance optimization: if we have enough files in current directory, skip complex operations
+            if len(current_files) > 1000:
+                print(f"   ⚡ Performance mode: Using current directory only ({len(current_files)} files)")
+                print(f"   ⚡ Skipping complex operations for faster processing")
+                all_files = current_files  # Use only current files for speed
+                parent_files = []  # Clear parent files to avoid confusion
+                self.files = all_files
+                self.current_files = current_files
+                self.parent_files = parent_files
+            
+            if not all_files:
+                print("❌ No CSV files found")
+                return False
+            
+            # Use simplified file checking for fetch-only mode (no continuous intervals needed)
+            print(f"📋 Determining files to download based on download tracking...")
+            
+            # Read download tracking file to determine what to download
+            tracking_path = self.in_dir + "download_tracking.txt"
+            last_downloaded_file = None
+            
+            if os.path.exists(tracking_path):
+                with open(tracking_path, "r") as f:
+                    last_downloaded_file = f.readline().strip()
+                print(f"📅 Last downloaded file from tracking: {last_downloaded_file}")
+            else:
+                print(f"📝 No download tracking file found, will download from beginning")
+            
+            # Sort files by timestamp with optimization for large datasets
+            print(f"   ⚡ Sorting {len(all_files)} files by timestamp...")
+            if len(all_files) > 5000:
+                print(f"   ⚡ Large dataset detected, using optimized sorting...")
+                # For very large datasets, we can optimize by sorting filename strings directly
+                # since the timestamp format is consistent and lexicographically sortable
+                sorted_files = sorted(all_files)  # Simple string sort is much faster
+                print(f"   ✅ Used fast string sort for {len(all_files)} files")
+            else:
+                # Use timestamp sorting for smaller datasets
+                sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+                print(f"   ✅ Used timestamp sort for {len(all_files)} files")
+            
+            # Find files to download (after the last downloaded file)
+            files_to_download = []
+            if last_downloaded_file:
+                # Find index of last downloaded file
+                last_index = None
+                for i, filename in enumerate(sorted_files):
+                    if filename == last_downloaded_file:
+                        last_index = i
+                        break
+                
+                if last_index is not None:
+                    # Get ALL files after the last downloaded file (no batch limits in fetch-only mode)
+                    files_after = sorted_files[last_index + 1:]
+                    files_to_download = files_after  # Download all newer files
+                    print(f"📊 Found {len(files_to_download)} new files to download after {last_downloaded_file}")
+                    print(f"🔄 Fetch-only mode: downloading ALL newer files (ignoring batch limits)")
+                else:
+                    print(f"⚠️ Last downloaded file not found in current list, downloading all available files")
+                    files_to_download = sorted_files  # Download all available files
+            else:
+                # No previous downloads, download all available files
+                files_to_download = sorted_files  # Download all available files
+                print(f"📊 No previous downloads, downloading all {len(files_to_download)} available files")
+                print(f"🔄 Fetch-only mode: downloading ALL available files (ignoring batch limits)")
+            
+            if not files_to_download:
+                print("ℹ️ No new files to download")
+                return True
+            
+            # Prepare files for organized download (no continuous checking needed)
+            print(f"✅ Selected {len(files_to_download)} files for organized download (no continuity check needed)")
+            
+            # Download selected files with time-based organization and connection resilience
+            print(f"⬇️ Downloading and organizing {len(files_to_download)} files by timestamp...")
+            download_count = 0
+            max_retries = 3
+            connection_retry_delay = 2  # seconds
+            organized_files = []  # Track successfully downloaded files with their paths
+            
+            for i, filename in enumerate(files_to_download, 1):
+                print(f"   📥 Downloading {i}/{len(files_to_download)}: {filename}")
+                
+                # Extract timestamp from filename for folder organization
+                try:
+                    timestamp = self.extract_timestamp_for_sorting(filename)
+                    if timestamp == datetime.min:
+                        print(f"   ⚠️ Could not parse timestamp from {filename}, using fallback location")
+                        # Fallback to raw root directory
+                        file_path = os.path.join(self.in_dir + "raw", filename)
+                    else:
+                        # Create time-based folder structure: raw/YYYY/MM/DD/HH/
+                        year_dir = os.path.join(self.in_dir + "raw", f"{timestamp.year:04d}")
+                        month_dir = os.path.join(year_dir, f"{timestamp.month:02d}")
+                        day_dir = os.path.join(month_dir, f"{timestamp.day:02d}")
+                        hour_dir = os.path.join(day_dir, f"{timestamp.hour:02d}")
+                        
+                        # Create directories if they don't exist
+                        os.makedirs(hour_dir, exist_ok=True)
+                        
+                        # Set the organized file path
+                        file_path = os.path.join(hour_dir, filename)
+                        
+                        # Log the organization
+                        hour_key = f"{timestamp.year:04d}/{timestamp.month:02d}/{timestamp.day:02d}/{timestamp.hour:02d}"
+                        print(f"      📁 Organizing to: {hour_key}/")
+                        
+                except Exception as e:
+                    print(f"   ⚠️ Error organizing {filename}: {e}, using fallback location")
+                    file_path = os.path.join(self.in_dir + "raw", filename)
+                
+                # Try downloading with retries for connection issues
+                download_success = False
+                for retry in range(max_retries):
+                    try:
+                        # Check if connection is still alive, reconnect if needed
+                        try:
+                            ftp.voidcmd("NOOP")  # Send keep-alive command
+                        except Exception:
+                            print(f"   🔌 Connection lost, reconnecting... (attempt {retry + 1})")
+                            try:
+                                ftp.quit()
+                            except:
+                                pass
+                            
+                            # Reconnect
+                            ftp = FTP()
+                            ftp.connect(host, int(port))
+                            ftp.login(user=user, passwd=passwd)
+                            print(f"   ✅ Reconnected successfully")
+                        
+                        # Determine which directory the file is in and navigate there
+                        if filename in current_files:
+                            ftp.cwd('/' + directory)
+                        elif filename in parent_files:
+                            parent_dir = '/'.join(directory.strip('/').split('/')[:-1])
+                            ftp.cwd('/' + parent_dir if parent_dir else '/')
+                        else:
+                            print(f"   ⚠️ Could not determine location of {filename}")
+                            break
+                        
+                        # Download the file to organized location
+                        with open(file_path, "wb") as f:
+                            ftp.retrbinary(f"RETR {filename}", f.write)
+                        download_count += 1
+                        download_success = True
+                        organized_files.append(file_path)  # Track organized file path
+                        break  # Success, exit retry loop
+                        
+                    except Exception as e:
+                        print(f"   ⚠️ Download attempt {retry + 1} failed for {filename}: {e}")
+                        if retry < max_retries - 1:
+                            print(f"   ⏳ Waiting {connection_retry_delay}s before retry...")
+                            time.sleep(connection_retry_delay)
+                        else:
+                            print(f"   ❌ Failed to download {filename} after {max_retries} attempts")
+                
+                # Add small delay between downloads to be gentle on the server
+                if download_success and i < len(files_to_download):
+                    time.sleep(0.1)  # 100ms delay between downloads
+            
+            # Update download tracking file with last downloaded file
+            if download_count > 0:
+                last_file = files_to_download[-1]  # Last file in the download list
+                tracking_path = self.in_dir + "download_tracking.txt"
+                with open(tracking_path, "w") as f:
+                    f.write(f"{last_file}\n")
+                
+                # Show organization summary
+                hours_organized = set()
+                for file_path in organized_files:
+                    # Extract hour directory from path
+                    path_parts = file_path.replace(self.in_dir + "raw", "").strip(os.sep).split(os.sep)
+                    if len(path_parts) >= 4:  # YYYY/MM/DD/HH format
+                        hour_key = "/".join(path_parts[:4])
+                        hours_organized.add(hour_key)
+                
+                print(f"✅ Fetch completed: {download_count} files downloaded and organized")
+                print(f"📝 Download tracking file updated with: {last_file}")
+                print(f"📁 Files organized into {len(hours_organized)} hour directories:")
+                for hour in sorted(hours_organized):
+                    files_in_hour = sum(1 for f in organized_files if hour in f)
+                    print(f"   📅 {hour}: {files_in_hour} files")
+                print(f"💾 Files organized in raw/ folder for future processing")
+                return True
+            else:
+                print("⚠️ No files were successfully downloaded")
+                return False
+                
+        except Exception as e:
+            print(f"❌ Error in simplified fetch mode: {e}")
+            return False
+        finally:
+            ftp.quit()
+            print(f"🔌 FTP connection closed")
+
+    def process_only_mode(self, control, modes_to_process):
+        """
+        Process-only mode: Process existing files in data folder without fetching new ones.
+        Uses the same logic as normal processing but works with existing files.
+        
+        Args:
+            control: Control configuration dictionary
+            modes_to_process: List of mode codes to process
+            
+        Returns:
+            bool: True if processing was successful, False otherwise
+        """
+        print(f"⚙️ PROCESS-ONLY MODE: Processing existing files without fetching new ones")
+        
+        # Get all CSV files from raw directory (including time-organized subdirectories)
+        raw_dir = self.in_dir + "raw/"
+        if not os.path.exists(raw_dir):
+            print(f"❌ Raw directory not found: {raw_dir}")
+            return False
+        
+        # Recursively find all CSV files in raw directory and subdirectories
+        all_raw_files = []
+        for root, dirs, files in os.walk(raw_dir):
+            for file in files:
+                if file.endswith('.csv'):
+                    # Store relative path from raw directory for consistency
+                    rel_path = os.path.relpath(os.path.join(root, file), raw_dir)
+                    if rel_path == file:  # File is directly in raw directory
+                        all_raw_files.append(file)
+                    else:  # File is in subdirectory, but we still track by filename for compatibility
+                        all_raw_files.append(file)
+        
+        if not all_raw_files:
+            print(f"❌ No CSV files found in raw directory: {raw_dir}")
+            return False
+        
+        # Remove duplicates (in case same filename exists in multiple subdirectories)
+        all_raw_files = list(set(all_raw_files))
+        print(f"📋 Found {len(all_raw_files)} CSV files in raw directory (including time-organized subdirectories)")
+        
+        # Set self.files to existing files for the file_check logic
+        self.files = all_raw_files
+        
+        # Use the existing file_check logic to determine what to process
+        # This will set self.filter_filenames appropriately based on process_tracking.txt
+        self.file_check(use_download_tracking=False)
+        
+        if not self.filter_filenames:
+            print(f"ℹ️ No new files to process based on tracking")
+            return True
+        
+        print(f"✅ Selected {len(self.filter_filenames)} files for processing")
+        
+        # Process the selected files
+        try:
+            # Merge files
+            start_time, end_time = self.merge_files(preserve_existing=True, time_shift=control["time_shift"])
+            print(f"✅ Files merged successfully: {start_time} to {end_time}")
+            
+            # Process each mode
+            for mode_code in modes_to_process:
+                mode_cfg = control.get("mode", {}).get(mode_code)
+                if not mode_cfg:
+                    print(f"⚠️ Skipping mode {mode_code}: no config found")
+                    continue
+
+                freq_min = float(mode_cfg.get("min", 0.5))
+                freq_max = float(mode_cfg.get("max", 1.0))
+                output_a = f"output_a_{mode_code}.csv"
+                output_f = f"output_f_{mode_code}.csv"
+
+                print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+                df_raw = self.compute_fft(
+                    freq_min=freq_min,
+                    freq_max=freq_max,
+                    output_a=output_a,
+                    output_f=output_f,
+                    save_plots=control.get("save_plots", False),
+                    reprocess_all=control.get("reprocess_all", False),
+                    control=control,
+                    mode_code=mode_code,
+                )
+                
+                # Apply timestamp trend fitting
+                if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
+                    print(f"=== Applying timestamp trend fitting for mode {mode_code} ===")
+                    df_freq_fitted, df_amp_fitted = self.apply_timestamp_trend_fitting(output_a, output_f)
+            
+            return True
+            
+        except Exception as e:
+            print(f"❌ Error during processing: {e}")
+            return False
+
+    def find_file_in_raw_directory(self, filename):
+        """
+        Find the actual path of a file in the raw directory, checking both root and time-organized subdirectories.
+        
+        Args:
+            filename: Name of the file to find
+            
+        Returns:
+            str: Full path to the file, or None if not found
+        """
+        raw_dir = self.in_dir + "raw/"
+        
+        # First check if file is directly in raw directory
+        direct_path = os.path.join(raw_dir, filename)
+        if os.path.exists(direct_path):
+            return direct_path
+        
+        # Search in time-organized subdirectories
+        for root, dirs, files in os.walk(raw_dir):
+            if filename in files:
+                return os.path.join(root, filename)
+        
+        return None
+
+    def update_process_tracking(self, last_processed_file):
+        """
+        Update process tracking file with the last successfully processed file.
+        
+        Args:
+            last_processed_file: Name of the last file that was successfully processed
+        """
+        tracking_path = self.in_dir + "process_tracking.txt"
+        with open(tracking_path, "w") as f:
+            f.write(f"{last_processed_file}\n")
+        print(f"📝 Updated process tracking with successfully processed file: {last_processed_file}")
 
     def round_to_15min(self, timestamp):
         """
@@ -635,6 +1840,9 @@ class FFT:
         output_f="output_f.csv",
         save_plots=True,
         reprocess_all=False,
+        control=None,
+        mode_code=None,
+        batch_number=None,
     ):
         """
         Compute FFT analysis on segment files.
@@ -647,6 +1855,9 @@ class FFT:
             output_f (str): Output CSV file path for frequencies (default: "output_f.csv")
             save_plots (bool): Whether to save plots to plots folder (default: True)
             reprocess_all (bool): Whether to reprocess all data in segment folder (default: False)
+            control (dict): Control configuration dictionary for MQTT publishing (optional)
+            mode_code (str): Mode code for MQTT publishing (optional)
+            batch_number (int): Batch number for logging (optional)
         """
         segment_dir = self.in_dir + "segment"
 
@@ -702,11 +1913,23 @@ class FFT:
             fft_results[filename] = {}
             valid_column_count = 0
 
+            # Log column structure for debugging
+            print(f"   📋 Processing file with {len(data.columns)} columns: {list(data.columns)}")
+            
             for column in data.columns:
-                numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
+                try:
+                    # Skip non-data columns that might exist in mixed datasets
+                    if any(skip_pattern.lower() in column.lower() for skip_pattern in ['timestamp', 'time', 'index', 'date']):
+                        print(f"   ⏭️ Skipping non-data column: '{column}'")
+                        continue
+                    
+                    numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
 
-                if len(numeric_signal) == 0:
-                    print(f"   ⛔ Skipping column '{column}' (no valid numeric data).")
+                    if len(numeric_signal) == 0:
+                        print(f"   ⛔ Skipping column '{column}' (no valid numeric data).")
+                        continue
+                except Exception as e:
+                    print(f"   ❌ Error processing column '{column}': {e}")
                     continue
 
                 signal = numeric_signal.values
@@ -722,15 +1945,19 @@ class FFT:
                 freq_no_dc = freq[1:]  # Skip DC component (0 Hz)
                 amplitudes_no_dc = amplitudes[1:]  # Skip DC component
                 
-                # Filter frequencies and corresponding amplitudes between freq_min and freq_max
-                # Only apply frequency filtering to specific columns
-                if "SC" in column or "SK" in column or "HL_var_1" in column or "HL_var_2" in column:
+                # Get processing strategy for this column
+                strategy = self.get_column_processing_strategy(column)
+                
+                # Apply frequency filtering based on strategy
+                if strategy['freq_range'] == 'mode_specific':
+                    # Use mode-specific frequency range
                     mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
-                    print(f"   🔍 Mode filtering for {column}: {freq_min}-{freq_max} Hz, found {len(mask)} frequencies")
+                    print(f"   🔍 {strategy['description']} for {column}: {freq_min}-{freq_max} Hz, found {np.sum(mask)} frequencies")
                 else:
-                    # For other columns, find native peak frequency (already DC-free)
-                    mask = (freq_no_dc >= 0.0) & (freq_no_dc <= 5.0)
-                    print(f"   🔍 Mode filtering for {column}: {0.0}-{5.0} Hz, found {len(mask)} frequencies")
+                    # Use strategy-specific frequency range
+                    freq_min_strategy, freq_max_strategy = strategy['freq_range']
+                    mask = (freq_no_dc >= freq_min_strategy) & (freq_no_dc <= freq_max_strategy)
+                    print(f"   🔍 {strategy['description']} for {column}: {freq_min_strategy}-{freq_max_strategy} Hz, found {np.sum(mask)} frequencies")
                 filtered_freq = freq_no_dc[mask]
                 filtered_amplitudes = amplitudes_no_dc[mask]
 
@@ -858,7 +2085,7 @@ class FFT:
         print("\nAmplitudes:")
         print(df_amp.head())
 
-        # Save raw FFT results (always append) with proper suffixes
+        # Save raw FFT results (always append) with proper suffixes and robust header handling
         if not df_freq.empty:
             # Add _freq suffix to column names
             df_freq_clean = df_freq.copy()
@@ -866,8 +2093,37 @@ class FFT:
                 col.replace("_freq", "") + "_freq" for col in df_freq_clean.columns
             ]
 
-            # Always append, write header only if file doesn't exist
+            # Robust header handling for mixed column structures
             header_f = not os.path.exists(output_f)
+            if header_f:
+                # First time writing - include all possible columns with headers
+                print(f"   📋 Creating frequency file with {len(df_freq_clean.columns)} column headers")
+            else:
+                # Check if existing file has different column structure
+                try:
+                    existing_df = pd.read_csv(output_f, nrows=0)  # Read only headers
+                    existing_cols = set(existing_df.columns)
+                    new_cols = set(df_freq_clean.columns)
+                    
+                    if existing_cols != new_cols:
+                        missing_in_existing = new_cols - existing_cols
+                        missing_in_new = existing_cols - new_cols
+                        
+                        if missing_in_existing:
+                            print(f"   ➕ New frequency columns detected: {missing_in_existing}")
+                        if missing_in_new:
+                            print(f"   ➖ Some existing frequency columns not in current batch: {missing_in_new}")
+                            # Add missing columns with NaN to maintain consistency
+                            for col in missing_in_new:
+                                if col != 'Timestamp':  # Don't add duplicate timestamp
+                                    df_freq_clean[col] = np.nan
+                        
+                        # Reorder columns to match existing file
+                        df_freq_clean = df_freq_clean.reindex(columns=sorted(df_freq_clean.columns))
+                        print(f"   🔗 Aligned frequency columns for consistent CSV structure")
+                except Exception as e:
+                    print(f"   ⚠️ Could not check existing frequency file structure: {e}")
+
             df_freq_clean.to_csv(output_f, mode="a", header=header_f)
             print(f"Raw frequencies appended to: {output_f}")
 
@@ -878,10 +2134,49 @@ class FFT:
                 col.replace("_amp", "") + "_amp" for col in df_amp_clean.columns
             ]
 
-            # Always append, write header only if file doesn't exist
+            # Robust header handling for mixed column structures
             header_a = not os.path.exists(output_a)
+            if header_a:
+                # First time writing - include all possible columns with headers
+                print(f"   📋 Creating amplitude file with {len(df_amp_clean.columns)} column headers")
+            else:
+                # Check if existing file has different column structure
+                try:
+                    existing_df = pd.read_csv(output_a, nrows=0)  # Read only headers
+                    existing_cols = set(existing_df.columns)
+                    new_cols = set(df_amp_clean.columns)
+                    
+                    if existing_cols != new_cols:
+                        missing_in_existing = new_cols - existing_cols
+                        missing_in_new = existing_cols - new_cols
+                        
+                        if missing_in_existing:
+                            print(f"   ➕ New amplitude columns detected: {missing_in_existing}")
+                        if missing_in_new:
+                            print(f"   ➖ Some existing amplitude columns not in current batch: {missing_in_new}")
+                            # Add missing columns with NaN to maintain consistency
+                            for col in missing_in_new:
+                                if col != 'Timestamp':  # Don't add duplicate timestamp
+                                    df_amp_clean[col] = np.nan
+                        
+                        # Reorder columns to match existing file
+                        df_amp_clean = df_amp_clean.reindex(columns=sorted(df_amp_clean.columns))
+                        print(f"   🔗 Aligned amplitude columns for consistent CSV structure")
+                except Exception as e:
+                    print(f"   ⚠️ Could not check existing amplitude file structure: {e}")
+
             df_amp_clean.to_csv(output_a, mode="a", header=header_a)
             print(f"Raw amplitudes appended to: {output_a}")
+        
+        # Update process tracking after successful FFT computation
+        if not df.empty and hasattr(self, 'filter_filenames') and self.filter_filenames:
+            last_processed_file = os.path.basename(self.filter_filenames[-1])
+            self.update_process_tracking(last_processed_file)
+        
+        # Publish to MQTT if control and mode_code are provided
+        if control is not None and mode_code is not None:
+            print(f"\n🚀 FFT computation completed for mode {mode_code}, triggering MQTT publish...")
+            self.publish_mqtt(control, mode_code, batch_number)
             
         # Return raw data
         return df
@@ -1050,26 +2345,394 @@ class FFT:
                     plt.close()
                     print(f"   📊 Timestamp frequency results with amplitude labels saved: {plot_path}")
 
+    def publish_mqtt(self, control, mode_code, batch_number=None):
+        """
+        Publish data to MQTT for a specific mode
+        
+        Args:
+            control: Control configuration dictionary
+            mode_code: Mode code to process
+            batch_number: Optional batch number for logging
+        """
+        print(f"\n🔍 DEBUG: publish_mqtt called for mode: {mode_code}, enabled: {control['mqtt']['enabled']}")
+        
+        if not control["mqtt"]["enabled"]:
+            print("❌ MQTT is disabled in control.json")
+            return
+            
+        batch_info = f" (Batch {batch_number})" if batch_number is not None else ""
+        print(f"\n=== Publishing data to MQTT for mode {mode_code}{batch_info} ===")
+        
+        # Publish to MQTT using mode-specific output files
+        try:
+            # Only include raw files for publishing (not fitted files)
+            output_files = [
+                f"output_a_{mode_code}.csv", 
+                f"output_f_{mode_code}.csv"
+            ]
 
+            # Determine client_id and token per mode
+            access_token_cfg = control["mqtt"].get("access_token")
+            if isinstance(access_token_cfg, dict):
+                device_client_id = f"acc_fft_{mode_code}"
+                device_token = access_token_cfg.get(device_client_id)
+            else:
+                device_client_id = control["mqtt"].get("client_id", f"acc_fft_{mode_code}")
+                device_token = access_token_cfg
+
+            if not device_token:
+                print(f"No access token configured for mode {mode_code}, skipping MQTT publish")
+                return
+
+            # Check if at least some CSV files exist before attempting to publish
+            # Filter to only existing files (fitted files might not always exist)
+            existing_files = [file for file in output_files if os.path.exists(file)]
+            if not existing_files:
+                print(f"No output CSV files found for mode {mode_code}, skipping MQTT publish")
+                return
+            
+            print(f"Found {len(existing_files)} output files for mode {mode_code}: {existing_files}")
+
+            import json
+            import time
+
+            # Get latest published timestamp for this mode
+            latest_published_key = f"latest_published_{mode_code}"
+            latest_published = control.get("mqtt", {}).get(latest_published_key, None)
+            print(f"🔍 Previous published timestamp for mode {mode_code}: {latest_published}")
+            
+            latest_published_timestamp = None
+            mqtt_client = None
+            connection_status = None
+
+            for file in output_files:
+                if not os.path.exists(file):
+                    print(f"File {file} does not exist, skipping")
+                    continue
+
+                try:
+                    df = pd.read_csv(file)
+                    
+                    if df.empty:
+                        print(f"File {file} is empty, skipping")
+                        continue
+                        
+                    # Filter data based on latest published timestamp
+                    if latest_published:
+                        try:
+                            df['Timestamp'] = pd.to_datetime(df['Timestamp'])
+                            latest_dt = pd.to_datetime(latest_published)
+                            df_to_publish = df[df['Timestamp'] > latest_dt]
+                            print(f"   📅 Filtering data after {latest_published}: {len(df_to_publish)} new records from {file}")
+                        except Exception as e:
+                            print(f"   ⚠️ Error filtering by timestamp, publishing all data: {e}")
+                            df_to_publish = df
+                    else:
+                        print(f"   📅 No previous timestamp found, publishing all data from {file}")
+                        df_to_publish = df
+                    
+                    if df_to_publish.empty:
+                        print(f"No data to publish from {file}")
+                        continue
+
+                    # Connect to MQTT broker just before publishing (lazy connection)
+                    if mqtt_client is None:
+                        print(f"   🔌 Establishing MQTT connection for publishing...")
+                        
+                        # Create MQTT client with robust connection handling
+                        mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=device_client_id)
+                        mqtt_client.username_pw_set(device_token, None)
+                        
+                        # Set up connection callbacks for monitoring
+                        connection_status = {"connected": False, "connection_lost": False}
+                        
+                        def on_connect(client, userdata, flags, rc, properties=None):
+                            if rc == 0:
+                                connection_status["connected"] = True
+                                connection_status["connection_lost"] = False
+                                print(f"   ✅ MQTT connected successfully for mode {mode_code}")
+                            else:
+                                print(f"   ❌ MQTT connection failed with code {rc}")
+                        
+                        def on_disconnect(client, userdata, flags, rc, properties=None):
+                            connection_status["connected"] = False
+                            connection_status["connection_lost"] = True
+                            print(f"   ⚠️ MQTT connection lost for mode {mode_code} (code: {rc})")
+                        
+                        def on_publish(client, userdata, mid, reason_code=None, properties=None):
+                            # This callback confirms message was published
+                            pass
+                        
+                        mqtt_client.on_connect = on_connect
+                        mqtt_client.on_disconnect = on_disconnect
+                        mqtt_client.on_publish = on_publish
+                        
+                        # Connect with retry logic
+                        max_connect_retries = 3
+                        connect_retry_count = 0
+                        
+                        while connect_retry_count < max_connect_retries:
+                            try:
+                                print(f"   🔌 Connecting to MQTT broker (attempt {connect_retry_count + 1}/{max_connect_retries})...")
+                                mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"], keepalive=60)
+                                mqtt_client.loop_start()
+                                
+                                # Wait for connection to be established
+                                connection_wait_time = 0
+                                max_wait_time = 10  # seconds
+                                while not connection_status["connected"] and connection_wait_time < max_wait_time:
+                                    time.sleep(0.5)
+                                    connection_wait_time += 0.5
+                                
+                                if connection_status["connected"]:
+                                    print(f"   ✅ Successfully connected to MQTT broker")
+                                    break
+                                else:
+                                    print(f"   ⚠️ Connection timeout after {max_wait_time}s")
+                                    mqtt_client.loop_stop()
+                                    mqtt_client.disconnect()
+                                    
+                            except Exception as e:
+                                print(f"   ❌ Connection attempt {connect_retry_count + 1} failed: {e}")
+                            
+                            connect_retry_count += 1
+                            if connect_retry_count < max_connect_retries:
+                                time.sleep(2)
+                        
+                        if not connection_status["connected"]:
+                            print(f"   ❌ Failed to connect to MQTT after {max_connect_retries} attempts, skipping remaining files for mode {mode_code}")
+                            break  # Break out of the file loop
+
+                        # Apply timestamp rounding to 15-minute intervals
+                        df_to_publish = df_to_publish.copy()
+                        df_to_publish['Timestamp'] = pd.to_datetime(df_to_publish['Timestamp'])
+                        df_to_publish['Timestamp'] = df_to_publish['Timestamp'].dt.floor('15T')
+                        
+                        # Group by rounded timestamp and take the mean of numeric columns
+                        numeric_cols = df_to_publish.select_dtypes(include=[np.number]).columns
+                        if len(numeric_cols) > 0:
+                            grouped = df_to_publish.groupby('Timestamp')[numeric_cols].mean().reset_index()
+                            print(f"   📊 Grouped {len(df_to_publish)} records into {len(grouped)} 15-minute intervals")
+                            df_to_publish = grouped
+
+                    # Check connection before each batch of messages
+                    if connection_status["connection_lost"] and not connection_status["connected"]:
+                        print(f"   🔌 Connection lost, attempting to reconnect...")
+                        reconnect_success = False
+                        for reconnect_attempt in range(3):
+                            try:
+                                mqtt_client.reconnect()
+                                time.sleep(1)
+                                if connection_status["connected"]:
+                                    reconnect_success = True
+                                    break
+                            except Exception as e:
+                                print(f"   ⚠️ Reconnect attempt {reconnect_attempt + 1} failed: {e}")
+                                time.sleep(1)
+                        
+                        if not reconnect_success:
+                            print(f"   ❌ Failed to reconnect, skipping {file}")
+                            continue
+
+                    # Publish each row as a separate message
+                    published_count = 0
+                    failed_count = 0
+                    
+                    max_publish_retries = 3
+                    
+                    for _, row in df_to_publish.iterrows():
+                        # Create flattened message structure with timestamp and individual columns
+                        timestamp_dt = pd.to_datetime(row['Timestamp'])
+                        ts_dt = timestamp_dt - pd.Timedelta(hours=7)  # ts = timestamp - 7 hours
+                        
+                        message = {
+                            "timestamp": timestamp_dt.strftime('%Y-%m-%d %H:%M:%S'),  # datetime format without T
+                            "ts": int(ts_dt.timestamp() * 1000)  # milliseconds since epoch as integer
+                        }
+                        
+                        # Add each column as a top-level field in the message
+                        for col, val in row.items():
+                            if col != 'Timestamp':  # Skip timestamp as it's already included
+                                if pd.notna(val) and isinstance(val, (int, float)):
+                                    message[col] = float(val)
+                                else:
+                                    message[col] = str(val) if pd.notna(val) else None
+                        
+                        # Track the latest timestamp for this batch using proper datetime comparison
+                        current_timestamp_dt = pd.to_datetime(row['Timestamp'])
+                        current_timestamp_str = current_timestamp_dt.strftime('%Y-%m-%d %H:%M:%S')
+                        
+                        if latest_published_timestamp is None:
+                            latest_published_timestamp = current_timestamp_str
+                        else:
+                            latest_dt = pd.to_datetime(latest_published_timestamp)
+                            if current_timestamp_dt > latest_dt:
+                                latest_published_timestamp = current_timestamp_str
+                        
+                        for retry_attempt in range(max_publish_retries):
+                            try:
+                                result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
+                                
+                                # Wait for publish confirmation with timeout
+                                publish_timeout = 10  # seconds
+                                result.wait_for_publish(timeout=publish_timeout)
+                                
+                                if result.is_published():
+                                    published_count += 1
+                                    break
+                                else:
+                                    print(f"   ⚠️ Publish failed for message, attempt {retry_attempt + 1}")
+                                    if retry_attempt == max_publish_retries - 1:
+                                        failed_count += 1
+                                    
+                            except Exception as e:
+                                print(f"   ❌ Error publishing message (attempt {retry_attempt + 1}): {e}")
+                                if retry_attempt == max_publish_retries - 1:
+                                    failed_count += 1
+                                else:
+                                    time.sleep(0.5)  # Brief delay before retry
+
+                        # Small delay between messages to avoid overwhelming the broker
+                        time.sleep(0.01)
+                    
+                    if published_count > 0:
+                        if failed_count > 0:
+                            print(f"⚠️ Published {published_count} records, failed {failed_count} records from {file} for mode {mode_code}")
+                        else:
+                            print(f"✅ Successfully published all {published_count} records from {file} to MQTT for mode {mode_code}")
+                except Exception as e:
+                    print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
+
+            # Update the latest published timestamp in control.json
+            # Update control dictionary in memory
+            if "mqtt" not in control:
+                control["mqtt"] = {}
+            
+            # Determine the actual latest timestamp by reading the CSV files
+            actual_latest_timestamp = None
+            try:
+                for file in [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]:
+                    if os.path.exists(file):
+                        df_check = pd.read_csv(file)
+                        if not df_check.empty and 'Timestamp' in df_check.columns:
+                            df_check['Timestamp'] = pd.to_datetime(df_check['Timestamp'])
+                            file_latest = df_check['Timestamp'].max()
+                            file_latest_str = file_latest.strftime('%Y-%m-%d %H:%M:%S')
+                            
+                            if actual_latest_timestamp is None:
+                                actual_latest_timestamp = file_latest_str
+                            else:
+                                if file_latest > pd.to_datetime(actual_latest_timestamp):
+                                    actual_latest_timestamp = file_latest_str
+                            
+                            print(f"📅 Latest timestamp in {file}: {file_latest_str}")
+                
+                if actual_latest_timestamp:
+                    print(f"📅 Actual latest timestamp across all CSV files: {actual_latest_timestamp}")
+            except Exception as e:
+                print(f"⚠️ Error reading actual latest timestamps from CSV files: {e}")
+            
+            # Use the actual latest timestamp from CSV files, or fall back to what was published in this session
+            timestamp_to_save = None
+            if actual_latest_timestamp is not None and actual_latest_timestamp.strip():
+                timestamp_to_save = actual_latest_timestamp
+                print(f"🎯 Using actual CSV latest timestamp: {timestamp_to_save}")
+            elif latest_published_timestamp is not None and latest_published_timestamp.strip():
+                timestamp_to_save = latest_published_timestamp
+                print(f"🎯 Using session published timestamp: {timestamp_to_save}")
+            elif latest_published and latest_published.strip():
+                timestamp_to_save = latest_published
+                print(f"🎯 Using previous timestamp: {timestamp_to_save}")
+                
+            # Only update if we have a valid timestamp
+            if timestamp_to_save:
+                control["mqtt"][latest_published_key] = timestamp_to_save
+                print(f"🔄 Updating control.json with latest timestamp: {timestamp_to_save}")
+                
+                # Save updated control.json
+                try:
+                    with open("control.json", "w") as f:
+                        json.dump(control, f, indent=4)
+                    
+                    # Verify the update by reading the file back
+                    with open("control.json", "r") as f:
+                        updated_control = json.load(f)
+                        saved_timestamp = updated_control.get("mqtt", {}).get(latest_published_key)
+                        if saved_timestamp == timestamp_to_save:
+                            print(f"✅ Verified: timestamp saved correctly in control.json")
+                            print(f"   📋 Key: {latest_published_key}")
+                            print(f"   🕒 Timestamp: {saved_timestamp}")
+                        else:
+                            print(f"⚠️ Warning: timestamp verification failed. Expected: {timestamp_to_save}, Got: {saved_timestamp}")
+                            print(f"   📋 Key: {latest_published_key}")
+                            print(f"   🔍 This indicates a potential file write/read issue")
+                            
+                except Exception as e:
+                    print(f"❌ Error updating control.json: {e}")
+            else:
+                print(f"⚠️ No valid timestamp to save for {latest_published_key}, keeping existing value")
+
+            # Clean up MQTT connection only if it was established
+            if mqtt_client is not None:
+                try:
+                    print(f"   🔌 Disconnecting MQTT client for mode {mode_code}...")
+                    mqtt_client.loop_stop()
+                    mqtt_client.disconnect()
+                    print(f"   ✅ MQTT client disconnected successfully")
+                except Exception as e:
+                    print(f"   ⚠️ Error during MQTT disconnect: {e}")
+            else:
+                print(f"   ℹ️ No MQTT connection was established for mode {mode_code}")
+                
+        except Exception as e:
+            print(f"❌ Error in MQTT publishing for mode {mode_code}: {e}")
+            import traceback
+            traceback.print_exc()
+            
 if __name__ == "__main__":
-    in_dir = os.environ["ACC_PROJECT_DIR"]
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description='FFT Processing with separate fetch and process modes')
+    parser.add_argument('--mode', choices=['fetch', 'process', 'combined'], default=None,
+                       help='Override operation mode: fetch (download only), process (process existing files), combined (both)')
+    parser.add_argument('--config', type=str, default='control.json',
+                       help='Path to control.json file (default: control.json)')
+    
+    args = parser.parse_args()
+    
+    # Load control settings
+    try:
+        with open(args.config, "r") as f:
+            control = json.load(f)
+        print(f"✅ Loaded configuration from {args.config}")
+    except Exception as e:
+        print(f"❌ Error loading {args.config}: {e}")
+        exit(1)
 
-    # Read control settings
-    with open("control.json", "r") as f:
-        control = json.load(f)
-
-    control["in_dir"] = in_dir
-    control["ftp"]["host"] = os.environ.get("ACC_IP")
-    control["ftp"]["port"] = "21"
-    control["ftp"]["user"] = os.environ.get("ACC_USERNAME")
-    control["ftp"]["password"] = os.environ.get("ACC_PASSWORD")
-    control["ftp"]["directory"] = os.environ.get("ACC_FOLDER")
-
-    with open("control.json", "w") as f:
-        json.dump(control, f, indent=4)
-
-    with open("control.json", "r") as f:
-        control = json.load(f)
+    # Determine operation mode - command line overrides config file
+    if args.mode:
+        print(f"🎯 Command line mode override: {args.mode}")
+        if args.mode == 'fetch':
+            fetch_enabled = True
+            process_enabled = False
+        elif args.mode == 'process':
+            fetch_enabled = False
+            process_enabled = True
+        elif args.mode == 'combined':
+            fetch_enabled = True
+            process_enabled = True
+    else:
+        # Use settings from control.json
+        fetch_enabled = control.get("fetch_enabled", True)
+        process_enabled = control.get("process_enabled", True)
+        print(f"📋 Using control.json settings")
+    
+    print(f"🔧 Active Process Control Settings:")
+    print(f"   📥 Fetch enabled: {fetch_enabled}")
+    print(f"   ⚙️ Process enabled: {process_enabled}")
+    
+    if not fetch_enabled and not process_enabled:
+        print("❌ Both fetch and process are disabled. Nothing to do.")
+        exit(1)
 
     credentials = [
         control["ftp"]["host"],
@@ -1090,55 +2753,87 @@ if __name__ == "__main__":
 
     fft = FFT(control["in_dir"], control["n_batches"], control["n_files"])
     
+    # Determine operation mode
+    if fetch_enabled and process_enabled:
+        print(f"🔄 COMBINED MODE: Both fetch and process enabled")
+        operation_mode = "combined"
+    elif fetch_enabled and not process_enabled:
+        print(f"🔽 FETCH-ONLY MODE: Only fetching data, no processing")
+        operation_mode = "fetch_only"
+    elif not fetch_enabled and process_enabled:
+        print(f"⚙️ PROCESS-ONLY MODE: Only processing existing data, no fetching")
+        operation_mode = "process_only"
+    
     # Process batches based on n_batches setting
     n_batches = control["n_batches"]
     batch_count = 0
     
-    print(f"Starting processing with n_batches = {n_batches}")
+    print(f"Starting with n_batches = {n_batches}, operation_mode = {operation_mode}")
     
     while True:
-        # Fetch new files
-        print(f"\n=== Processing Batch {batch_count + 1} ===")
-        if not fft.ftp_fetch(credentials):
-            print("⚠️ No continuous files found. Stopping processing.")
-            break
+        print(f"\n=== Batch {batch_count + 1} ===")
         
-        # Check if any new files were found
-        if not fft.filter_filenames:
-            print("⚠️ No continuous files found. Stopping processing.")
-            break
+        if operation_mode == "fetch_only":
+            # Fetch-only mode
+            if not fft.fetch_only_mode(credentials):
+                print("⚠️ No files fetched. Stopping.")
+                break
+            print("✅ Fetch-only batch completed")
             
-        # Merge files for this batch
-        start_time, end_time = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"])
-        
-        # Compute FFT per selected mode using SC-specific band limits
-        for mode_code in modes_to_process:
-            mode_cfg = control.get("mode", {}).get(mode_code)
-            if not mode_cfg:
-                print(f"Skipping mode {mode_code}: no config found in control.json")
-                continue
-
-            freq_min = float(mode_cfg.get("min", 0.5))
-            freq_max = float(mode_cfg.get("max", 1.0))
-
-            output_a = f"output_a_{mode_code}.csv"
-            output_f = f"output_f_{mode_code}.csv"
-
-            print(f"\n=== Processing mode {mode_code} with SC band [{freq_min}, {freq_max}] Hz ===")
-            reprocess_all = control.get("reprocess_all", False)
-            df_raw = fft.compute_fft(
-                freq_min=freq_min,
-                freq_max=freq_max,
-                output_a=output_a,
-                output_f=output_f,
-                save_plots=control.get("save_plots", False),
-                reprocess_all=reprocess_all,
-            )
+        elif operation_mode == "process_only":
+            # Process-only mode
+            if not fft.process_only_mode(control, modes_to_process):
+                print("⚠️ No files processed. Stopping.")
+                break
+            print("✅ Process-only batch completed")
             
-            # Apply timestamp trend fitting to the generated output files
-            if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
-                print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
-                df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
+        else:  # combined mode
+            # Combined mode: fetch using download tracking, then process using process tracking
+            print("🔄 Combined mode: Fetching with download tracking...")
+            if not fft.ftp_fetch(credentials):
+                print("⚠️ No continuous files found. Stopping processing.")
+                break
+            
+            # Check if any new files were found
+            if not fft.filter_filenames:
+                print("⚠️ No continuous files found. Stopping processing.")
+                break
+                
+            # Merge files for this batch (will update process tracking)
+            print("🔄 Combined mode: Processing with process tracking...")
+            start_time, end_time = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"])
+            
+            # Compute FFT per selected mode using SC-specific band limits
+            for mode_code in modes_to_process:
+                mode_cfg = control.get("mode", {}).get(mode_code)
+                if not mode_cfg:
+                    print(f"Skipping mode {mode_code}: no config found in control.json")
+                    continue
+
+                freq_min = float(mode_cfg.get("min", 0.5))
+                freq_max = float(mode_cfg.get("max", 1.0))
+
+                output_a = f"output_a_{mode_code}.csv"
+                output_f = f"output_f_{mode_code}.csv"
+
+                print(f"\n=== Processing mode {mode_code} with SC band [{freq_min}, {freq_max}] Hz ===")
+                reprocess_all = control.get("reprocess_all", False)
+                df_raw = fft.compute_fft(
+                    freq_min=freq_min,
+                    freq_max=freq_max,
+                    output_a=output_a,
+                    output_f=output_f,
+                    save_plots=control.get("save_plots", False),
+                    reprocess_all=reprocess_all,
+                    control=control,
+                    mode_code=mode_code,
+                    batch_number=batch_count + 1,
+                )
+                
+                # Apply timestamp trend fitting to the generated output files
+                if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
+                    print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
+                    df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
         
         # Increment batch counter
         batch_count += 1
@@ -1149,194 +2844,5 @@ if __name__ == "__main__":
             break
         elif n_batches <= 0:
             print(f"Infinite mode (n_batches = {n_batches}), continuing to next batch...")
-        else:
-            print(f"Completed batch {batch_count}/{n_batches}, continuing...")
-    
-    if control["mqtt"]["enabled"]:
-        # After all batch processing is complete, publish accumulated data from CSV files to MQTT
-        print(f"\n=== Publishing accumulated data from CSV files to MQTT ===")
-            
-        # Publish to MQTT using mode-specific output files
-        try:
-            for mode_code in modes_to_process:
-                output_files = [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]
 
-                # Determine client_id and token per mode
-                access_token_cfg = control["mqtt"].get("access_token")
-                if isinstance(access_token_cfg, dict):
-                    device_client_id = f"acc_fft_{mode_code}"
-                    device_token = access_token_cfg.get(device_client_id)
-                else:
-                    device_client_id = control["mqtt"].get("client_id", f"acc_fft_{mode_code}")
-                    device_token = access_token_cfg
-
-                if not device_token:
-                    print(f"No access token configured for mode {mode_code}, skipping MQTT publish")
-                    continue
-
-                # Check if CSV files exist before attempting to publish
-                files_exist = all(os.path.exists(file) for file in output_files)
-                if not files_exist:
-                    print(f"Output CSV files not found for mode {mode_code}, skipping MQTT publish")
-                    continue
-
-                print(f"Publishing data for mode {mode_code} from CSV files...")
-
-                mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=device_client_id)
-                mqtt_client.username_pw_set(device_token, None)
-                mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
-                mqtt_client.loop_start()
-
-                # Get latest published timestamp for this mode
-                latest_published_key = f"latest_published_{mode_code}"
-                latest_published = control.get("mqtt", {}).get(latest_published_key, None)
-                
-                latest_published_timestamp = None
-
-                # Send delete command for last 6 hours before republishing
-                try:
-                    six_hours_ago = pd.Timestamp.now() - pd.Timedelta(hours=6)
-                    delete_message = {
-                        "ts": int((six_hours_ago.timestamp()) * 1000),
-                        "values": {
-                            "command": "delete_data",
-                            "start_time": six_hours_ago.strftime("%Y-%m-%d %H:%M:%S"),
-                            "end_time": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            "mode": mode_code,
-                            "reason": "safety_republishing"
-                        }
-                    }
-                    
-                    delete_topic = control["mqtt"]["topic"].replace("/data", "/command")
-                    result = mqtt_client.publish(delete_topic, json.dumps(delete_message))
-                    result.wait_for_publish()
-                    
-                    if result.is_published():
-                        print(f"🗑️ Sent delete command for last 6 hours data (mode {mode_code})")
-                        print(f"   Delete range: {six_hours_ago.strftime('%Y-%m-%d %H:%M:%S')} to {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}")
-                    else:
-                        print(f"⚠️ Failed to send delete command for mode {mode_code}")
-                        
-                except Exception as e:
-                    print(f"⚠️ Error sending delete command for mode {mode_code}: {e}")
-
-                for file in output_files:
-                    try:
-                        df = pd.read_csv(file)
-                        df.set_index("Timestamp", inplace=True)
-                        df.index = pd.to_datetime(df.index)
-                        
-                        # Calculate 6 hours ago timestamp for safety republishing
-                        six_hours_ago = pd.Timestamp.now() - pd.Timedelta(hours=6)
-                        
-                        # Filter data to include records from last 6 hours for safety republishing
-                        df_safety = df[df.index >= six_hours_ago]
-                        
-                        # Also filter data to only include records after the latest published timestamp
-                        if latest_published:
-                            latest_published_dt = pd.to_datetime(latest_published)
-                            df_new = df[df.index > latest_published_dt]
-                            print(f"Filtering {file}: found {len(df_new)} new records after {latest_published}")
-                            
-                            # Combine new records with safety republishing (last 6 hours)
-                            df_to_publish = pd.concat([df_new, df_safety]).drop_duplicates()
-                            print(f"Safety republishing: including {len(df_safety)} records from last 6 hours")
-                            print(f"Total records to publish: {len(df_to_publish)} (new: {len(df_new)}, safety: {len(df_safety)})")
-                        else:
-                            print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
-                            df_to_publish = df
-                        
-                        if df_to_publish.empty:
-                            print(f"No data to publish from {file}")
-                            continue
-
-                        # Apply timestamp rounding to 15-minute intervals
-                        def round_to_15min(timestamp):
-                            dt = pd.to_datetime(timestamp)
-                            # Round to nearest 15-minute interval
-                            minutes = dt.minute
-                            if minutes < 7.5:
-                                rounded_minutes = 0
-                            elif minutes < 22.5:
-                                rounded_minutes = 15
-                            elif minutes < 37.5:
-                                rounded_minutes = 30
-                            elif minutes < 52.5:
-                                rounded_minutes = 45
-                            else:
-                                rounded_minutes = 0
-                                dt = dt + pd.Timedelta(hours=1)
-                            
-                            return dt.replace(minute=rounded_minutes, second=0, microsecond=0)
-                        
-                        df_to_publish.index = df_to_publish.index.map(round_to_15min)
-                        
-                        # Convert index back to string format for publishing
-                        df_to_publish.index = df_to_publish.index.strftime("%Y-%m-%d %H:%M:%S")
-
-                        # Columns already have _amp or _freq suffixes from the file
-                        print(f"Publishing {len(df_to_publish)} records from {file} (timestamps rounded to 15-minute intervals)")
-
-                        published_count = 0
-                        for index, row in df_to_publish.iterrows():
-                            message = {
-                                "ts": int(((pd.to_datetime(index) - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
-                                "values": {
-                                    "timestamp": pd.to_datetime(index).strftime("%Y-%m-%d %H:%M:%S"),
-                                    **{col: float(row[col]) for col in row.index},
-                                },
-                            }
-                            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
-                            result.wait_for_publish()
-                            
-                            if result.is_published():
-                                published_count += 1
-                                # Track the latest timestamp that was successfully published
-                                if latest_published_timestamp is None or pd.to_datetime(index) > pd.to_datetime(latest_published_timestamp):
-                                    latest_published_timestamp = index
-                                    print(f"🔄 Updated latest_published_timestamp to: {latest_published_timestamp}")
-                            else:
-                                print(f"⚠️ Failed to publish record for timestamp: {index}")
-                            
-                        print(f"✅ Successfully published {published_count} new records from {file} to MQTT for mode {mode_code}")
-                    except Exception as e:
-                        print(f"❌ Error publishing {file} for mode {mode_code}: {e}")
-
-                # Update the latest published timestamp in control.json
-                print(f"🔄 Updating control.json with latest timestamp: {latest_published_timestamp}")
-                
-                # Update control dictionary in memory
-                if "mqtt" not in control:
-                    control["mqtt"] = {}
-                
-                # Use the latest published timestamp if available, otherwise keep the existing one
-                timestamp_to_save = latest_published_timestamp if latest_published_timestamp is not None else latest_published
-                control["mqtt"][latest_published_key] = timestamp_to_save
-                
-                # Save updated control.json
-                try:
-                    with open("control.json", "w") as f:
-                        json.dump(control, f, indent=4)
-                    print(f"📝 Successfully updated control.json - {latest_published_key}: {timestamp_to_save}")
-                    
-                    # Verify the update by reading the file back
-                    with open("control.json", "r") as f:
-                        updated_control = json.load(f)
-                        saved_timestamp = updated_control.get("mqtt", {}).get(latest_published_key)
-                        if saved_timestamp == timestamp_to_save:
-                            print(f"✅ Verified: timestamp saved correctly in control.json")
-                        else:
-                            print(f"⚠️ Warning: timestamp verification failed - Expected: {timestamp_to_save}, Got: {saved_timestamp}")
-                            
-                except Exception as e:
-                    print(f"❌ Failed to update control.json: {e}")
-                    import traceback
-                    traceback.print_exc()
-
-                mqtt_client.loop_stop()
-                mqtt_client.disconnect()
-                
-        except Exception as e:
-            print(f"Error in MQTT publishing: {e}")
-    else:
-        print(f"MQTT publishing is disabled")
+    print(f"\n🎉 {operation_mode.upper()} completed! Total batches processed: {batch_count}")

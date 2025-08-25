@@ -7,3 +7,5 @@ segment/
 data/
 output_a_*.csv
 output_f_*.csv
+download_tracking.txt
+processing_tracking.txt
