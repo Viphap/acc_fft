@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import paho.mqtt.client as mqtt
 import pandas as pd
+import pytz
 from scipy.interpolate import UnivariateSpline
 
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
@@ -2098,6 +2099,7 @@ class FFT:
             if header_f:
                 # First time writing - include all possible columns with headers
                 print(f"   📋 Creating frequency file with {len(df_freq_clean.columns)} column headers")
+                df_freq_clean.to_csv(output_f, mode="w", header=True)
             else:
                 # Check if existing file has different column structure
                 try:
@@ -2111,21 +2113,56 @@ class FFT:
                         
                         if missing_in_existing:
                             print(f"   ➕ New frequency columns detected: {missing_in_existing}")
-                        if missing_in_new:
-                            print(f"   ➖ Some existing frequency columns not in current batch: {missing_in_new}")
-                            # Add missing columns with NaN to maintain consistency
+                            print(f"   🔄 Need to recreate file with expanded headers")
+                            
+                            # Read existing data
+                            existing_data = pd.read_csv(output_f, index_col='Timestamp')
+                            
+                            # Add missing columns to existing data
+                            for col in missing_in_existing:
+                                if col != 'Timestamp':
+                                    existing_data[col] = np.nan
+                            
+                            # Add missing columns to new data  
                             for col in missing_in_new:
-                                if col != 'Timestamp':  # Don't add duplicate timestamp
+                                if col != 'Timestamp':
                                     df_freq_clean[col] = np.nan
+                            
+                            # Combine and reorder columns consistently
+                            all_cols = sorted(list(existing_cols.union(new_cols)))
+                            if 'Timestamp' in all_cols:
+                                all_cols.remove('Timestamp')  # Will be added as index
+                            
+                            existing_data = existing_data.reindex(columns=all_cols)
+                            df_freq_clean = df_freq_clean.reindex(columns=all_cols)
+                            
+                            # Recreate file with expanded structure
+                            existing_data.to_csv(output_f, mode="w", header=True)
+                            df_freq_clean.to_csv(output_f, mode="a", header=False)
+                            
+                            print(f"   ✅ Recreated frequency file with {len(all_cols)} columns")
+                        else:
+                            # Same columns, just append
+                            if missing_in_new:
+                                # Add missing columns with NaN to maintain consistency
+                                for col in missing_in_new:
+                                    if col != 'Timestamp':
+                                        df_freq_clean[col] = np.nan
+                                
+                                # Reorder columns to match existing file
+                                df_freq_clean = df_freq_clean.reindex(columns=sorted(df_freq_clean.columns))
+                            
+                            df_freq_clean.to_csv(output_f, mode="a", header=False)
+                    else:
+                        # Same structure, just append
+                        df_freq_clean.to_csv(output_f, mode="a", header=False)
                         
-                        # Reorder columns to match existing file
-                        df_freq_clean = df_freq_clean.reindex(columns=sorted(df_freq_clean.columns))
-                        print(f"   🔗 Aligned frequency columns for consistent CSV structure")
                 except Exception as e:
                     print(f"   ⚠️ Could not check existing frequency file structure: {e}")
-
-            df_freq_clean.to_csv(output_f, mode="a", header=header_f)
-            print(f"Raw frequencies appended to: {output_f}")
+                    # Fallback to simple append
+                    df_freq_clean.to_csv(output_f, mode="a", header=False)
+            
+            print(f"Raw frequencies saved to: {output_f}")
 
         if not df_amp.empty:
             # Add _amp suffix to column names
@@ -2139,6 +2176,7 @@ class FFT:
             if header_a:
                 # First time writing - include all possible columns with headers
                 print(f"   📋 Creating amplitude file with {len(df_amp_clean.columns)} column headers")
+                df_amp_clean.to_csv(output_a, mode="w", header=True)
             else:
                 # Check if existing file has different column structure
                 try:
@@ -2152,21 +2190,56 @@ class FFT:
                         
                         if missing_in_existing:
                             print(f"   ➕ New amplitude columns detected: {missing_in_existing}")
-                        if missing_in_new:
-                            print(f"   ➖ Some existing amplitude columns not in current batch: {missing_in_new}")
-                            # Add missing columns with NaN to maintain consistency
+                            print(f"   🔄 Need to recreate file with expanded headers")
+                            
+                            # Read existing data
+                            existing_data = pd.read_csv(output_a, index_col='Timestamp')
+                            
+                            # Add missing columns to existing data
+                            for col in missing_in_existing:
+                                if col != 'Timestamp':
+                                    existing_data[col] = np.nan
+                            
+                            # Add missing columns to new data  
                             for col in missing_in_new:
-                                if col != 'Timestamp':  # Don't add duplicate timestamp
+                                if col != 'Timestamp':
                                     df_amp_clean[col] = np.nan
+                            
+                            # Combine and reorder columns consistently
+                            all_cols = sorted(list(existing_cols.union(new_cols)))
+                            if 'Timestamp' in all_cols:
+                                all_cols.remove('Timestamp')  # Will be added as index
+                            
+                            existing_data = existing_data.reindex(columns=all_cols)
+                            df_amp_clean = df_amp_clean.reindex(columns=all_cols)
+                            
+                            # Recreate file with expanded structure
+                            existing_data.to_csv(output_a, mode="w", header=True)
+                            df_amp_clean.to_csv(output_a, mode="a", header=False)
+                            
+                            print(f"   ✅ Recreated amplitude file with {len(all_cols)} columns")
+                        else:
+                            # Same columns, just append
+                            if missing_in_new:
+                                # Add missing columns with NaN to maintain consistency
+                                for col in missing_in_new:
+                                    if col != 'Timestamp':
+                                        df_amp_clean[col] = np.nan
+                                
+                                # Reorder columns to match existing file
+                                df_amp_clean = df_amp_clean.reindex(columns=sorted(df_amp_clean.columns))
+                            
+                            df_amp_clean.to_csv(output_a, mode="a", header=False)
+                    else:
+                        # Same structure, just append
+                        df_amp_clean.to_csv(output_a, mode="a", header=False)
                         
-                        # Reorder columns to match existing file
-                        df_amp_clean = df_amp_clean.reindex(columns=sorted(df_amp_clean.columns))
-                        print(f"   🔗 Aligned amplitude columns for consistent CSV structure")
                 except Exception as e:
                     print(f"   ⚠️ Could not check existing amplitude file structure: {e}")
-
-            df_amp_clean.to_csv(output_a, mode="a", header=header_a)
-            print(f"Raw amplitudes appended to: {output_a}")
+                    # Fallback to simple append
+                    df_amp_clean.to_csv(output_a, mode="a", header=False)
+            
+            print(f"Raw amplitudes saved to: {output_a}")
         
         # Update process tracking after successful FFT computation
         if not df.empty and hasattr(self, 'filter_filenames') and self.filter_filenames:
@@ -2543,20 +2616,32 @@ class FFT:
                     for _, row in df_to_publish.iterrows():
                         # Create flattened message structure with timestamp and individual columns
                         timestamp_dt = pd.to_datetime(row['Timestamp'])
-                        ts_dt = timestamp_dt - pd.Timedelta(hours=7)  # ts = timestamp - 7 hours
+                        
+                        # Calculate ts as timestamp - 7 hours
+                        ts_dt = timestamp_dt - pd.Timedelta(hours=7)
+                        
+                        # Convert to milliseconds since epoch
+                        ts_milliseconds = int(ts_dt.timestamp() * 1000)
+                        
+                        # Debug: Print timestamp conversion for verification
+                        print(f"   🔍 Timestamp: {timestamp_dt} -> ts_dt: {ts_dt} -> ms: {ts_milliseconds}")
                         
                         message = {
-                            "timestamp": timestamp_dt.strftime('%Y-%m-%d %H:%M:%S'),  # datetime format without T
-                            "ts": int(ts_dt.timestamp() * 1000)  # milliseconds since epoch as integer
+                            "ts": ts_milliseconds,  # milliseconds since epoch as integer,
+                            "values": {
+                                "timestamp": timestamp_dt.strftime('%Y-%m-%d %H:%M:%S'),  # datetime format without T  
+                            }
                         }
                         
                         # Add each column as a top-level field in the message
                         for col, val in row.items():
                             if col != 'Timestamp':  # Skip timestamp as it's already included
                                 if pd.notna(val) and isinstance(val, (int, float)):
-                                    message[col] = float(val)
+                                    message["values"][col] = float(val)
                                 else:
-                                    message[col] = str(val) if pd.notna(val) else None
+                                    message["values"][col] = str(val) if pd.notna(val) else None
+                        
+                        print(f"   🔍 Message: {message}")
                         
                         # Track the latest timestamp for this batch using proper datetime comparison
                         current_timestamp_dt = pd.to_datetime(row['Timestamp'])
