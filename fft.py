@@ -17,6 +17,7 @@ os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).repla
 class FFT:
     def __init__(self, in_dir, file_batches=1, n_files=90):
         self.in_dir = in_dir
+        print(self.in_dir)
         self.file_batches = (
             file_batches  # Number of batches of 30 files to fetch (None for infinite)
         )
@@ -864,14 +865,14 @@ class FFT:
                         # Find the position of last_file in the chunk and use that as the tracking point
                         chunk_last_file = chunk[chunk.index(last_file)]
                         print(f"   ✅ Confirmed last continuous file: {chunk_last_file}")
-                        with open(self.in_dir + "/download_tracking.txt", "w") as f:
+                        with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as f:
                             f.write(f"{chunk_last_file}\n")
                             f.close()
                         break
             else:
                 # Fallback to the original behavior if no continuous chunks found
                 print(f"   ⚠️ No continuous chunks found, using last file as fallback: {last_file}")
-            with open(self.in_dir + "/download_tracking.txt", "w") as f:
+            with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as f:
                 f.write(f"{last_file}\n")
                 f.close()
             
@@ -1469,7 +1470,7 @@ class FFT:
             print(f"📋 Determining files to download based on download tracking...")
             
             # Read download tracking file to determine what to download
-            tracking_path = self.in_dir + "download_tracking.txt"
+            tracking_path = os.path.join(self.in_dir, "download_tracking.txt")
             last_downloaded_file = None
             
             if os.path.exists(tracking_path):
@@ -1492,28 +1493,20 @@ class FFT:
                 sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
                 print(f"   ✅ Used timestamp sort for {len(all_files)} files")
             
-            # Find files to download (after the last downloaded file)
-            files_to_download = []
+            # Normalize file names to basenames for consistent comparison
+            current_files = [os.path.basename(f) for f in current_files]
+            parent_files = [os.path.basename(f) for f in parent_files]
+            sorted_files = [os.path.basename(f) for f in sorted_files]
+
+            # Find files to download (strictly after the tracked timestamp)
             if last_downloaded_file:
-                # Find index of last downloaded file
-                last_index = None
-                for i, filename in enumerate(sorted_files):
-                    if filename == last_downloaded_file:
-                        last_index = i
-                        break
-                
-                if last_index is not None:
-                    # Get ALL files after the last downloaded file (no batch limits in fetch-only mode)
-                    files_after = sorted_files[last_index + 1:]
-                    files_to_download = files_after  # Download all newer files
-                    print(f"📊 Found {len(files_to_download)} new files to download after {last_downloaded_file}")
-                    print(f"🔄 Fetch-only mode: downloading ALL newer files (ignoring batch limits)")
-                else:
-                    print(f"⚠️ Last downloaded file not found in current list, downloading all available files")
-                    files_to_download = sorted_files  # Download all available files
+                last_ts = self.extract_timestamp_for_sorting(last_downloaded_file)
+                files_to_download = [f for f in sorted_files if self.extract_timestamp_for_sorting(f) > last_ts]
+                print(f"📊 Selected {len(files_to_download)} newer files after {last_downloaded_file} (timestamp-based)")
+                print(f"🔄 Fetch-only mode: downloading ALL newer files (ignoring batch limits)")
             else:
-                # No previous downloads, download all available files
-                files_to_download = sorted_files  # Download all available files
+                # No previous downloads or empty tracking: download all files
+                files_to_download = sorted_files
                 print(f"📊 No previous downloads, downloading all {len(files_to_download)} available files")
                 print(f"🔄 Fetch-only mode: downloading ALL available files (ignoring batch limits)")
             
@@ -1615,7 +1608,7 @@ class FFT:
             # Update download tracking file with last downloaded file
             if download_count > 0:
                 last_file = files_to_download[-1]  # Last file in the download list
-                tracking_path = self.in_dir + "download_tracking.txt"
+                tracking_path = os.path.join(self.in_dir, "download_tracking.txt")
                 with open(tracking_path, "w") as f:
                     f.write(f"{last_file}\n")
                 
@@ -1696,6 +1689,12 @@ class FFT:
         
         if not self.filter_filenames:
             print(f"ℹ️ No new files to process based on tracking")
+            return True
+        
+        # Enforce exact file count requirement for processing
+        if len(self.filter_filenames) != self.n_files:
+            print(f"⚠️ Skipping processing: need exactly {self.n_files} files, found {len(self.filter_filenames)}")
+            print(f"   Waiting for enough continuous files to accumulate before processing")
             return True
         
         print(f"✅ Selected {len(self.filter_filenames)} files for processing")
@@ -2774,6 +2773,368 @@ class FFT:
             import traceback
             traceback.print_exc()
             
+    def fetch_for_combined_mode(self, credentials):
+        """
+        Fetch mode for combined operation: Uses simplified fetch logic but respects batch limits.
+        Combines the speed of fetch_only_mode with the batch control needed for combined mode.
+        
+        Args:
+            credentials: FTP connection credentials [host, port, user, passwd, directory]
+            
+        Returns:
+            bool: True if files were fetched, False otherwise
+        """
+        print(f"🔄 COMBINED FETCH MODE: Fast download with batch limits and continuous checking")
+        
+        host, port, user, passwd, directory = credentials
+        
+        # Connect to FTP
+        print(f"🌐 Connecting to FTP server: {host}:{port}")
+        ftp = FTP()
+        ftp.connect(host, int(port))
+        ftp.login(user=user, passwd=passwd)
+        
+        try:
+            # Get basic file lists with optimized scanning (same as fetch_only_mode)
+            print(f"📂 Getting file lists (optimized)...")
+            
+            # Get files from current directory with timeout and chunking
+            print(f"   📂 Current directory: {directory}")
+            ftp.cwd(directory)
+            
+            # Use faster file listing with timeout
+            print(f"   ⚡ Scanning current directory (this may take a moment for large directories)...")
+            try:
+                # Set a reasonable timeout for large directories
+                original_timeout = ftp.sock.gettimeout() if hasattr(ftp, 'sock') and ftp.sock else None
+                if hasattr(ftp, 'sock') and ftp.sock:
+                    ftp.sock.settimeout(60)  # 60 second timeout
+                
+                all_current_files = ftp.nlst()
+                current_files = [f for f in all_current_files if f.endswith('.csv')]
+                
+                # Restore original timeout
+                if hasattr(ftp, 'sock') and ftp.sock and original_timeout:
+                    ftp.sock.settimeout(original_timeout)
+                    
+                print(f"   📋 Found {len(current_files)} CSV files in current directory (scanned {len(all_current_files)} total files)")
+                
+                # If we have too many files, consider sampling for faster processing
+                if len(current_files) > 10000:
+                    print(f"   ⚡ Large directory detected ({len(current_files)} files), optimizing for speed...")
+                    
+            except Exception as e:
+                print(f"   ⚠️ Error scanning current directory: {e}")
+                current_files = []
+            
+            # Get files from parent directory with optimization
+            parent_files = []
+            try:
+                directory_parts = directory.strip('/').split('/')
+                if len(directory_parts) > 1:
+                    parent_dir = '/'.join(directory_parts[:-1])
+                    print(f"   📂 Parent directory: {parent_dir} (quick scan)")
+                    ftp.cwd('/' + parent_dir)
+                    
+                    # Quick scan with timeout
+                    try:
+                        if hasattr(ftp, 'sock') and ftp.sock:
+                            ftp.sock.settimeout(30)  # Shorter timeout for parent directory
+                        
+                        all_parent_files = ftp.nlst()
+                        
+                        # Filter parent files that match pattern (simplified and faster)
+                        if current_files:
+                            sample_file = current_files[0]
+                            pattern_parts = sample_file.split("_")
+                            if len(pattern_parts) >= 3:
+                                pattern = "_".join(pattern_parts[:3]) + "_"
+                                # Use set for faster lookups
+                                current_files_set = set(current_files)
+                                parent_files = [f for f in all_parent_files 
+                                              if f.startswith(pattern) and f.endswith('.csv') 
+                                              and f not in current_files_set]
+                        
+                        print(f"   📋 Found {len(parent_files)} additional CSV files in parent directory")
+                        
+                    except Exception as e:
+                        print(f"   ⚠️ Parent directory scan timeout or error: {e}")
+                        parent_files = []
+                        
+            except Exception as e:
+                print(f"   ⚠️ Could not access parent directory: {e}")
+            
+            # Combine all files and set for basic file checking
+            all_files = current_files + parent_files
+            self.files = all_files
+            self.current_files = current_files
+            self.parent_files = parent_files
+            
+            print(f"📊 Total files available: {len(all_files)}")
+            
+            # Performance optimization: if we have enough files in current directory, skip complex operations
+            if len(current_files) > 1000:
+                print(f"   ⚡ Performance mode: Using current directory only ({len(current_files)} files)")
+                print(f"   ⚡ Skipping complex operations for faster processing")
+                all_files = current_files  # Use only current files for speed
+                parent_files = []  # Clear parent files to avoid confusion
+                self.files = all_files
+                self.current_files = current_files
+                self.parent_files = parent_files
+            
+            if not all_files:
+                print("❌ No CSV files found")
+                return False
+            
+            # Use download tracking to determine what to download (same as fetch_only_mode)
+            print(f"📋 Determining files to download based on download tracking...")
+            
+            # Read download tracking file to determine what to download
+            tracking_path = os.path.join(self.in_dir, "download_tracking.txt")
+            last_downloaded_file = None
+            
+            if os.path.exists(tracking_path):
+                with open(tracking_path, "r") as f:
+                    last_downloaded_file = f.readline().strip()
+                print(f"📅 Last downloaded file from tracking: {last_downloaded_file}")
+            else:
+                print(f"📝 No download tracking file found, will download from beginning")
+            
+            # Sort files by timestamp with optimization for large datasets
+            print(f"   ⚡ Sorting {len(all_files)} files by timestamp...")
+            if len(all_files) > 5000:
+                print(f"   ⚡ Large dataset detected, using optimized sorting...")
+                # For very large datasets, we can optimize by sorting filename strings directly
+                # since the timestamp format is consistent and lexicographically sortable
+                sorted_files = sorted(all_files)  # Simple string sort is much faster
+                print(f"   ✅ Used fast string sort for {len(all_files)} files")
+            else:
+                # Use timestamp sorting for smaller datasets
+                sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+                print(f"   ✅ Used timestamp sort for {len(all_files)} files")
+            
+            # Normalize file names to basenames for consistent comparison
+            current_files = [os.path.basename(f) for f in current_files]
+            parent_files = [os.path.basename(f) for f in parent_files]
+            all_files = [os.path.basename(f) for f in all_files]
+            sorted_files = [os.path.basename(f) for f in sorted_files]
+
+            # Find files to download (strictly after the tracked timestamp)
+            if last_downloaded_file:
+                last_ts = self.extract_timestamp_for_sorting(last_downloaded_file)
+                files_after_last = [f for f in sorted_files if self.extract_timestamp_for_sorting(f) > last_ts]
+                print(f"📊 Selected {len(files_after_last)} newer files after {last_downloaded_file} (timestamp-based)")
+            else:
+                # No previous downloads or empty tracking: download all files
+                files_after_last = sorted_files
+                print(f"📊 No previous downloads, downloading all {len(files_after_last)} available files")
+            
+            if not files_after_last:
+                print("ℹ️ No new files to download")
+                return True
+            
+            # Now apply continuous interval checking and batch limits (like the original ftp_fetch)
+            print(f"🔍 Checking for continuous time intervals in {len(files_after_last)} newer files...")
+            continuous_chunks = self.check_continuous_intervals(files_after_last, file_dir=self.in_dir + "raw/")
+            
+            if continuous_chunks:
+                # Choose the earliest continuous chunk that can satisfy n_files, else the largest
+                sorted_chunks = sorted(continuous_chunks, key=lambda x: self.extract_timestamp_for_sorting(x[0]))
+                candidate_chunk = None
+                for ch in sorted_chunks:
+                    if len(ch) >= self.n_files:
+                        candidate_chunk = ch
+                        break
+                if candidate_chunk is None:
+                    candidate_chunk = max(sorted_chunks, key=len)
+                
+                # Find actual file paths for organized files
+                continuous_files = []
+                for filename in candidate_chunk:
+                    file_path = self.find_file_in_raw_directory(filename)
+                    if file_path:
+                        continuous_files.append(file_path)
+                    else:
+                        print(f"   ⚠️ Could not find file: {filename}")
+                
+                # Calculate time span for the selected chunk (bounded to n_files if batch mode)
+                chosen_files = continuous_files if self.file_batches is None else continuous_files[: self.n_files]
+                self.filter_filenames = chosen_files
+                
+                ts_files = [os.path.basename(f) for f in chosen_files]
+                chunk_start = self.extract_timestamp_for_sorting(ts_files[0])
+                chunk_end = self.extract_timestamp_for_sorting(ts_files[-1])
+                chunk_duration = (chunk_end - chunk_start).total_seconds()
+                
+                if self.file_batches is None:
+                    print(f"   ♾️ Infinite mode: will process all {len(chosen_files)} continuous files")
+                else:
+                    print(f"   📦 Batch mode: will process exactly {len(chosen_files)} continuous files (limit: {self.n_files})")
+                    print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
+                    print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
+                    
+                if self.file_batches is not None and len(chosen_files) < self.n_files:
+                    print(f"   ⚠️ Warning: Only {len(chosen_files)} continuous files available, need {self.n_files}")
+                    print(f"   ⚠️ This may result in incomplete processing")
+            else:
+                print(f"   ⚠️ No continuous chunks found in newer files")
+                self.filter_filenames = []
+            
+            # Download filtered files if we have at least some continuous files
+            if len(self.filter_filenames) > 0:
+                print(f"⬇️ Downloading {len(self.filter_filenames)} continuous files...")
+                download_count = 0
+                max_retries = 3
+                connection_retry_delay = 2  # seconds
+                organized_files = []  # Track successfully downloaded files with their paths
+                
+                for i, filename in enumerate(self.filter_filenames, 1):
+                    remote_filename = os.path.split(filename)[-1]
+                    print(f"   📥 Downloading {i}/{len(self.filter_filenames)}: {remote_filename}")
+                    
+                    # Extract timestamp from filename for folder organization
+                    try:
+                        timestamp = self.extract_timestamp_for_sorting(remote_filename)
+                        if timestamp == datetime.min:
+                            print(f"   ⚠️ Could not parse timestamp from {remote_filename}, using fallback location")
+                            # Fallback to raw root directory
+                            file_path = os.path.join(self.in_dir + "raw", remote_filename)
+                        else:
+                            # Create time-based folder structure: raw/YYYY/MM/DD/HH/
+                            year_dir = os.path.join(self.in_dir + "raw", f"{timestamp.year:04d}")
+                            month_dir = os.path.join(year_dir, f"{timestamp.month:02d}")
+                            day_dir = os.path.join(month_dir, f"{timestamp.day:02d}")
+                            hour_dir = os.path.join(day_dir, f"{timestamp.hour:02d}")
+                            
+                            # Create directories if they don't exist
+                            os.makedirs(hour_dir, exist_ok=True)
+                            
+                            # Set the organized file path
+                            file_path = os.path.join(hour_dir, remote_filename)
+                            
+                            # Log the organization
+                            hour_key = f"{timestamp.year:04d}/{timestamp.month:02d}/{timestamp.day:02d}/{timestamp.hour:02d}"
+                            print(f"      📁 Organizing to: {hour_key}/")
+                            
+                    except Exception as e:
+                        print(f"   ⚠️ Error organizing {remote_filename}: {e}, using fallback location")
+                        file_path = os.path.join(self.in_dir + "raw", remote_filename)
+                    
+                    # Try downloading with retries for connection issues
+                    download_success = False
+                    for retry in range(max_retries):
+                        try:
+                            # Check if connection is still alive, reconnect if needed
+                            try:
+                                ftp.voidcmd("NOOP")  # Send keep-alive command
+                            except Exception:
+                                print(f"   🔌 Connection lost, reconnecting... (attempt {retry + 1})")
+                                try:
+                                    ftp.quit()
+                                except:
+                                    pass
+                                
+                                # Reconnect
+                                ftp = FTP()
+                                ftp.connect(host, int(port))
+                                ftp.login(user=user, passwd=passwd)
+                                print(f"   ✅ Reconnected successfully")
+                            
+                            # Determine which directory the file is in and navigate there
+                            if remote_filename in current_files:
+                                ftp.cwd('/' + directory)
+                            elif remote_filename in parent_files:
+                                parent_dir = '/'.join(directory.strip('/').split('/')[:-1])
+                                ftp.cwd('/' + parent_dir if parent_dir else '/')
+                            else:
+                                print(f"   ⚠️ Could not determine location of {remote_filename}")
+                                break
+                            
+                            # Download the file to organized location
+                            with open(file_path, "wb") as f:
+                                ftp.retrbinary(f"RETR {remote_filename}", f.write)
+                            download_count += 1
+                            download_success = True
+                            organized_files.append(file_path)  # Track organized file path
+                            break  # Success, exit retry loop
+                            
+                        except Exception as e:
+                            print(f"   ⚠️ Download attempt {retry + 1} failed for {remote_filename}: {e}")
+                            if retry < max_retries - 1:
+                                print(f"   ⏳ Waiting {connection_retry_delay}s before retry...")
+                                time.sleep(connection_retry_delay)
+                            else:
+                                print(f"   ❌ Failed to download {remote_filename} after {max_retries} attempts")
+                    
+                    # Add small delay between downloads to be gentle on the server
+                    if download_success and i < len(self.filter_filenames):
+                        time.sleep(0.1)  # 100ms delay between downloads
+                
+                # Update download tracking file with the last downloaded file from the continuous portion
+                if download_count > 0:
+                    last_file = os.path.split(self.filter_filenames[-1])[-1]
+                    print(f"📝 Updating download tracking file with last continuous file: {last_file}")
+                    
+                    # Verify this file was actually processed continuously
+                    final_filenames = [os.path.basename(f) for f in self.filter_filenames]
+                    final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
+                    
+                    if final_continuous_chunks:
+                        # Find which chunk contains our last file and use the actual last file from that chunk
+                        for chunk in final_continuous_chunks:
+                            if last_file in chunk:
+                                # Find the position of last_file in the chunk and use that as the tracking point
+                                chunk_last_file = chunk[chunk.index(last_file)]
+                                print(f"   ✅ Confirmed last continuous file: {chunk_last_file}")
+                                with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as f:
+                                    f.write(f"{chunk_last_file}\n")
+                                    f.close()
+                                break
+                    else:
+                        # Fallback to the original behavior if no continuous chunks found
+                        print(f"   ⚠️ No continuous chunks found, using last file as fallback: {last_file}")
+                        with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as f:
+                            f.write(f"{last_file}\n")
+                            f.close()
+                    
+                    # Show organization summary
+                    hours_organized = set()
+                    for file_path in organized_files:
+                        # Extract hour directory from path
+                        path_parts = file_path.replace(self.in_dir + "raw", "").strip(os.sep).split(os.sep)
+                        if len(path_parts) >= 4:  # YYYY/MM/DD/HH format
+                            hour_key = "/".join(path_parts[:4])
+                            hours_organized.add(hour_key)
+                    
+                    print(f"✅ Combined fetch completed: {download_count} files downloaded and organized")
+                    print(f"📝 Download tracking file updated with: {last_file}")
+                    print(f"📁 Files organized into {len(hours_organized)} hour directories:")
+                    for hour in sorted(hours_organized):
+                        files_in_hour = sum(1 for f in organized_files if hour in f)
+                        print(f"   📅 {hour}: {files_in_hour} files")
+                    print(f"💾 Files organized in raw/ folder for future processing")
+                    
+                    # Check if we have enough files for optimal processing
+                    if len(self.filter_filenames) < self.n_files:
+                        print(f"⚠️ Warning: Downloaded {len(self.filter_filenames)} files, which is less than the requested {self.n_files}")
+                        print(f"   This may result in incomplete 15-minute interval processing")
+                    
+                    return True
+                else:
+                    print("⚠️ No files were successfully downloaded")
+                    return False
+            else:
+                print(f"⏭️ No continuous files found to download.")
+                print(f"   📝 Tracking file remains unchanged (no continuous data available)")
+                return False
+                
+        except Exception as e:
+            print(f"❌ Error in combined fetch mode: {e}")
+            return False
+        finally:
+            ftp.quit()
+            print(f"🔌 FTP connection closed")
+
 if __name__ == "__main__":
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='FFT Processing with separate fetch and process modes')
@@ -2836,7 +3197,7 @@ if __name__ == "__main__":
         except Exception:
             modes_to_process.append(str(m))
 
-    fft = FFT(control["in_dir"], control["n_batches"], control["n_files"])
+    fft = FFT(os.environ["ACC_PROJECT_DIR"], control["n_batches"], control["n_files"])
     
     # Determine operation mode
     if fetch_enabled and process_enabled:
@@ -2875,7 +3236,7 @@ if __name__ == "__main__":
         else:  # combined mode
             # Combined mode: fetch using download tracking, then process using process tracking
             print("🔄 Combined mode: Fetching with download tracking...")
-            if not fft.ftp_fetch(credentials):
+            if not fft.fetch_for_combined_mode(credentials):
                 print("⚠️ No continuous files found. Stopping processing.")
                 break
             
