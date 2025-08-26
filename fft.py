@@ -3220,11 +3220,13 @@ if __name__ == "__main__":
         print(f"\n=== Batch {batch_count + 1} ===")
         
         if operation_mode == "fetch_only":
-            # Fetch-only mode
-            if not fft.fetch_only_mode(credentials):
-                print("⚠️ No files fetched. Stopping.")
-                break
-            print("✅ Fetch-only batch completed")
+            # Fetch-only mode: run continuously, sleep if no new files
+            fetched = fft.fetch_only_mode(credentials)
+            if not fetched:
+                print("⏳ No new files. Waiting before next check...")
+                time.sleep(15)
+            else:
+                print("✅ Fetch-only batch completed")
             
         elif operation_mode == "process_only":
             # Process-only mode
