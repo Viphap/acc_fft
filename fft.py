@@ -22,8 +22,10 @@ class FFT:
             file_batches  # Number of batches of 30 files to fetch (None for infinite)
         )
         self.n_files = n_files
-        os.makedirs(in_dir + "raw", exist_ok=True)
+        os.makedirs(os.path.join(in_dir, "raw"), exist_ok=True)
         self.filter_filenames = []
+        # Track last successfully downloaded filename in this run
+        self.last_downloaded_filename = None
         
         # Note: This class now includes continuous interval checking to ensure
         # that only files with continuous 10-second intervals are processed,
@@ -249,7 +251,7 @@ class FFT:
                 
                 # Check for continuous intervals
                 print(f"   🔍 Checking for continuous time intervals in {len(self.files)} files...")
-                continuous_chunks = self.check_continuous_intervals(self.files, file_dir=self.in_dir + "raw/")
+                continuous_chunks = self.check_continuous_intervals(self.files, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
                 
                 if continuous_chunks:
                     # For first run, process files in proper chunks (n_files per batch)
@@ -315,18 +317,18 @@ class FFT:
                 if latest_file_index is not None:
                                     # Get all files after the latest processed file (more efficient than looping)
                     newer_files = sorted_files[latest_file_index + 1:]
-                    newer_files = [self.in_dir + "raw/" + f for f in newer_files]
+                    newer_files = [os.path.join(self.in_dir, "raw", f) for f in newer_files]
                     print(f"   ✅ Found {len(newer_files)} newer files than {latest_merged_files} (using efficient index search)")
                     print(f"   📊 Search efficiency: O(log n) instead of O(n) - processed {len(self.files)} files in {len(sorted_files)} sorted positions")
                 else:
                     # Fallback: if file not found, process all files
                     print(f"   ⚠️ Latest file {latest_merged_files} not found in current file list, processing all files")
-                    newer_files = [self.in_dir + "raw/" + f for f in self.files]
+                    newer_files = [os.path.join(self.in_dir, "raw", f) for f in self.files]
                 
                 # Check for continuous intervals in newer files
                 print(f"   🔍 Checking for continuous time intervals in {len(newer_files)} newer files...")
                 newer_files_basenames = [os.path.basename(f) for f in newer_files]
-                continuous_chunks = self.check_continuous_intervals(newer_files_basenames, file_dir=self.in_dir + "raw/")
+                continuous_chunks = self.check_continuous_intervals(newer_files_basenames, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
                 
                 if continuous_chunks:
                     # Choose the earliest continuous chunk that can satisfy n_files, else the largest
@@ -794,14 +796,14 @@ class FFT:
             corrected_timestamps = self.detect_and_correct_time_jumps(final_filenames, file_dir=None)
             
             # Check continuous intervals using corrected timestamps
-            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
+            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
             
             if final_continuous_chunks:
                 # Ensure we get exactly n_files continuous files for processing
                 continuous_chunk = self.select_continuous_n_files(final_continuous_chunks)
                 
                 if continuous_chunk:
-                    self.filter_filenames = [self.in_dir + "raw/" + f for f in continuous_chunk]
+                    self.filter_filenames = [os.path.join(self.in_dir, "raw", f) for f in continuous_chunk]
                 
                 # Calculate time span for the final selected chunk
                     final_chunk_start = self.extract_timestamp_for_sorting(continuous_chunk[0])
@@ -856,7 +858,7 @@ class FFT:
             
             # Verify this file was actually processed continuously
             final_filenames = [os.path.basename(f) for f in self.filter_filenames]
-            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
+            final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
             
             if final_continuous_chunks:
                 # Find which chunk contains our last file and use the actual last file from that chunk
@@ -892,7 +894,7 @@ class FFT:
             return False
 
     def merge_files(self, preserve_existing=True, time_shift=None):
-        segment_dir = self.in_dir + "segment"
+        segment_dir = os.path.join(self.in_dir, "segment")
         os.makedirs(segment_dir, exist_ok=True)
 
         # Only delete existing segment files if preserve_existing is False
@@ -1533,10 +1535,10 @@ class FFT:
                     if timestamp == datetime.min:
                         print(f"   ⚠️ Could not parse timestamp from {filename}, using fallback location")
                         # Fallback to raw root directory
-                        file_path = os.path.join(self.in_dir + "raw", filename)
+                        file_path = os.path.join(self.in_dir, "raw", filename)
                     else:
                         # Create time-based folder structure: raw/YYYY/MM/DD/HH/
-                        year_dir = os.path.join(self.in_dir + "raw", f"{timestamp.year:04d}")
+                        year_dir = os.path.join(self.in_dir, "raw", f"{timestamp.year:04d}")
                         month_dir = os.path.join(year_dir, f"{timestamp.month:02d}")
                         day_dir = os.path.join(month_dir, f"{timestamp.day:02d}")
                         hour_dir = os.path.join(day_dir, f"{timestamp.hour:02d}")
@@ -1553,7 +1555,7 @@ class FFT:
                         
                 except Exception as e:
                     print(f"   ⚠️ Error organizing {filename}: {e}, using fallback location")
-                    file_path = os.path.join(self.in_dir + "raw", filename)
+                    file_path = os.path.join(self.in_dir, "raw", filename)
                 
                 # Try downloading with retries for connection issues
                 download_success = False
@@ -1588,6 +1590,14 @@ class FFT:
                         # Download the file to organized location
                         with open(file_path, "wb") as f:
                             ftp.retrbinary(f"RETR {filename}", f.write)
+                        # Verify non-empty file and update last downloaded tracking immediately
+                        try:
+                            if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+                                self.last_downloaded_filename = filename
+                                with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as tf:
+                                    tf.write(f"{filename}\n")
+                        except Exception:
+                            pass
                         download_count += 1
                         download_success = True
                         organized_files.append(file_path)  # Track organized file path
@@ -1616,7 +1626,7 @@ class FFT:
                 hours_organized = set()
                 for file_path in organized_files:
                     # Extract hour directory from path
-                    path_parts = file_path.replace(self.in_dir + "raw", "").strip(os.sep).split(os.sep)
+                    path_parts = file_path.replace(os.path.join(self.in_dir, "raw"), "").strip(os.sep).split(os.sep)
                     if len(path_parts) >= 4:  # YYYY/MM/DD/HH format
                         hour_key = "/".join(path_parts[:4])
                         hours_organized.add(hour_key)
@@ -1655,7 +1665,7 @@ class FFT:
         print(f"⚙️ PROCESS-ONLY MODE: Processing existing files without fetching new ones")
         
         # Get all CSV files from raw directory (including time-organized subdirectories)
-        raw_dir = self.in_dir + "raw/"
+        raw_dir = os.path.join(self.in_dir, "raw") + os.sep
         if not os.path.exists(raw_dir):
             print(f"❌ Raw directory not found: {raw_dir}")
             return False
@@ -1750,7 +1760,7 @@ class FFT:
         Returns:
             str: Full path to the file, or None if not found
         """
-        raw_dir = self.in_dir + "raw/"
+        raw_dir = os.path.join(self.in_dir, "raw") + os.sep
         
         # First check if file is directly in raw directory
         direct_path = os.path.join(raw_dir, filename)
@@ -2935,7 +2945,7 @@ class FFT:
             
             # Now apply continuous interval checking and batch limits (like the original ftp_fetch)
             print(f"🔍 Checking for continuous time intervals in {len(files_after_last)} newer files...")
-            continuous_chunks = self.check_continuous_intervals(files_after_last, file_dir=self.in_dir + "raw/")
+            continuous_chunks = self.check_continuous_intervals(files_after_last, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
             
             if continuous_chunks:
                 # Choose the earliest continuous chunk that can satisfy n_files, else the largest
@@ -2998,10 +3008,10 @@ class FFT:
                         if timestamp == datetime.min:
                             print(f"   ⚠️ Could not parse timestamp from {remote_filename}, using fallback location")
                             # Fallback to raw root directory
-                            file_path = os.path.join(self.in_dir + "raw", remote_filename)
+                            file_path = os.path.join(self.in_dir, "raw", remote_filename)
                         else:
                             # Create time-based folder structure: raw/YYYY/MM/DD/HH/
-                            year_dir = os.path.join(self.in_dir + "raw", f"{timestamp.year:04d}")
+                            year_dir = os.path.join(self.in_dir, "raw", f"{timestamp.year:04d}")
                             month_dir = os.path.join(year_dir, f"{timestamp.month:02d}")
                             day_dir = os.path.join(month_dir, f"{timestamp.day:02d}")
                             hour_dir = os.path.join(day_dir, f"{timestamp.hour:02d}")
@@ -3018,7 +3028,7 @@ class FFT:
                             
                     except Exception as e:
                         print(f"   ⚠️ Error organizing {remote_filename}: {e}, using fallback location")
-                        file_path = os.path.join(self.in_dir + "raw", remote_filename)
+                        file_path = os.path.join(self.in_dir, "raw", remote_filename)
                     
                     # Try downloading with retries for connection issues
                     download_success = False
@@ -3053,6 +3063,14 @@ class FFT:
                             # Download the file to organized location
                             with open(file_path, "wb") as f:
                                 ftp.retrbinary(f"RETR {remote_filename}", f.write)
+                            # Verify non-empty file and update last downloaded tracking immediately
+                            try:
+                                if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+                                    self.last_downloaded_filename = remote_filename
+                                    with open(os.path.join(self.in_dir, "download_tracking.txt"), "w") as tf:
+                                        tf.write(f"{remote_filename}\n")
+                            except Exception:
+                                pass
                             download_count += 1
                             download_success = True
                             organized_files.append(file_path)  # Track organized file path
@@ -3077,7 +3095,7 @@ class FFT:
                     
                     # Verify this file was actually processed continuously
                     final_filenames = [os.path.basename(f) for f in self.filter_filenames]
-                    final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=self.in_dir + "raw/")
+                    final_continuous_chunks = self.check_continuous_intervals(final_filenames, file_dir=os.path.join(self.in_dir, "raw") + os.sep)
                     
                     if final_continuous_chunks:
                         # Find which chunk contains our last file and use the actual last file from that chunk
@@ -3101,7 +3119,7 @@ class FFT:
                     hours_organized = set()
                     for file_path in organized_files:
                         # Extract hour directory from path
-                        path_parts = file_path.replace(self.in_dir + "raw", "").strip(os.sep).split(os.sep)
+                        path_parts = file_path.replace(os.path.join(self.in_dir, "raw"), "").strip(os.sep).split(os.sep)
                         if len(path_parts) >= 4:  # YYYY/MM/DD/HH format
                             hour_key = "/".join(path_parts[:4])
                             hours_organized.add(hour_key)
@@ -3221,12 +3239,24 @@ if __name__ == "__main__":
         
         if operation_mode == "fetch_only":
             # Fetch-only mode: run continuously, sleep if no new files
-            fetched = fft.fetch_only_mode(credentials)
-            if not fetched:
-                print("⏳ No new files. Waiting before next check...")
-                time.sleep(15)
-            else:
-                print("✅ Fetch-only batch completed")
+            try:
+                fetched = fft.fetch_only_mode(credentials)
+                if not fetched:
+                    print("⏳ No new files. Waiting before next check...")
+                    time.sleep(15)
+                else:
+                    print("✅ Fetch-only batch completed")
+            except KeyboardInterrupt:
+                # On Ctrl+C, ensure we persist last downloaded filename if available
+                if getattr(fft, "last_downloaded_filename", None):
+                    try:
+                        with open(os.path.join(fft.in_dir, "download_tracking.txt"), "w") as tf:
+                            tf.write(f"{fft.last_downloaded_filename}\n")
+                        print(f"📝 Saved last downloaded to tracking: {fft.last_downloaded_filename}")
+                    except Exception as e:
+                        print(f"⚠️ Failed to update tracking on exit: {e}")
+                print("👋 Exiting by user request (Ctrl+C)")
+                break
             
         elif operation_mode == "process_only":
             # Process-only mode
