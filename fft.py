@@ -935,14 +935,14 @@ class FFT:
             # Set up connection events and basic reconnect policy
             connected_event = threading.Event()
 
-            def _on_connect(client, userdata, flags, reason_code, properties=None):
+            def _on_connect(client, userdata, flags, reason_code, properties):
                 if reason_code == 0:
                     connected_event.set()
                     print("✅ MQTT connected")
                 else:
                     print(f"⚠️ MQTT connect returned non-zero code: {reason_code}")
 
-            def _on_disconnect(client, userdata, reason_code):
+            def _on_disconnect(client, userdata, reason_code, properties):
                 print(f"⚠️ MQTT disconnected: {reason_code}")
 
             mqtt_client.on_connect = _on_connect
