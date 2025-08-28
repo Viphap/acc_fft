@@ -578,7 +578,7 @@ class FFT:
             # Append frequency data
             if segment_freq_data:
                 # Create a single-row DataFrame for this segment
-                freq_row = pd.DataFrame([segment_freq_data], index=[timestamp+timedelta(hours=0, minutes=15, seconds=0)])
+                freq_row = pd.DataFrame([segment_freq_data], index=[timestamp])
                 freq_row.index.name = "Timestamp"
                 
                 if os.path.exists(output_f):
@@ -710,14 +710,14 @@ class FFT:
             timestamp_str = filename.replace(".csv", "")
             try:
                 # Parse the timestamp from segment filename (new format: YYYY-MM-DD_HH-MM-SS)
-                timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S")
+                timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S") + timedelta(hours=0, minutes=15, seconds=0)
                 # Round to 15-minute interval
                 timestamp = self._round_timestamp_to_15min(timestamp)
             except:
                 # Fallback to old format if new format fails
                 try:
                     start_time_str = timestamp_str.split("_")[0:2]  # YYYYMMDD_HHMMSS
-                    timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S")
+                    timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S") + timedelta(hours=0, minutes=15, seconds=0)
                     timestamp = self._round_timestamp_to_15min(timestamp)
                 except:
                     timestamp = datetime.now()  # Final fallback
