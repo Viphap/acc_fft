@@ -929,7 +929,7 @@ class FFT:
 
             mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=control["mqtt"]["client_id"])
             mqtt_client.username_pw_set(control["mqtt"]["access_token"][f"acc_fft_{mode_code}"], None)
-            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"])
+            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"], keepalive=600)
             mqtt_client.loop_start()
 
             # Get latest published timestamp for this mode
