@@ -3,6 +3,8 @@ import os
 import re
 from datetime import datetime, timedelta
 import glob
+import threading
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -929,8 +931,33 @@ class FFT:
 
             mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=control["mqtt"]["client_id"])
             mqtt_client.username_pw_set(control["mqtt"]["access_token"][f"acc_fft_{mode_code}"], None)
-            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"], keepalive=600)
+
+            # Set up connection events and basic reconnect policy
+            connected_event = threading.Event()
+
+            def _on_connect(client, userdata, flags, reason_code, properties=None):
+                if reason_code == 0:
+                    connected_event.set()
+                    print("✅ MQTT connected")
+                else:
+                    print(f"⚠️ MQTT connect returned non-zero code: {reason_code}")
+
+            def _on_disconnect(client, userdata, reason_code):
+                print(f"⚠️ MQTT disconnected: {reason_code}")
+
+            mqtt_client.on_connect = _on_connect
+            mqtt_client.on_disconnect = _on_disconnect
+            mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
+
+            # Increase keepalive to reduce broker idle disconnects
+            mqtt_client.connect(control["mqtt"]["broker"], control["mqtt"]["port"], keepalive=120)
             mqtt_client.loop_start()
+            # Wait for connection (up to 10s)
+            if not connected_event.wait(timeout=10):
+                print("❌ MQTT failed to establish connection within timeout. Aborting publish.")
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
+                return
 
             # Get latest published timestamp for this mode
             latest_published_key = f"latest_published_{mode_code}"
@@ -968,6 +995,15 @@ class FFT:
 
                     published_count = 0
                     for index, row in df.iterrows():
+                        # Ensure connection is alive before each publish
+                        if not mqtt_client.is_connected():
+                            print("🔁 MQTT not connected. Attempting to reconnect...")
+                            try:
+                                mqtt_client.reconnect()
+                                time.sleep(0.05)
+                            except Exception as reconnect_err:
+                                print(f"❌ MQTT reconnect failed: {reconnect_err}")
+                                break
                         # Round the timestamp to 15-minute interval for MQTT publishing
                         rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index))
                         message = {
@@ -977,9 +1013,25 @@ class FFT:
                                 **{col: float(row[col]) for col in row.index},
                             },
                         }
-                        result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message))
-                        result.wait_for_publish()
-                        
+                        try:
+                            result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message), qos=1)
+                            # For QoS 1, this waits until PUBACK is received
+                            result.wait_for_publish()
+                        except Exception as pub_err:
+                            print(f"⚠️ Publish error for timestamp {index}: {pub_err}")
+                            # Attempt a single reconnect and retry
+                            try:
+                                if not mqtt_client.is_connected():
+                                    mqtt_client.reconnect()
+                                    time.sleep(0.05)
+                                    result = mqtt_client.publish(control["mqtt"]["topic"], json.dumps(message), qos=1)
+                                    result.wait_for_publish()
+                                else:
+                                    raise
+                            except Exception as retry_err:
+                                print(f"❌ Retry publish failed for timestamp {index}: {retry_err}")
+                                continue
+
                         if result.is_published():
                             published_count += 1
                             # Track the latest timestamp that was successfully published (using rounded timestamp)
@@ -1020,6 +1072,8 @@ class FFT:
                 import traceback
                 traceback.print_exc()
 
+            # Small drain to ensure network flush
+            time.sleep(0.2)
             mqtt_client.loop_stop()
             mqtt_client.disconnect()
             
@@ -1075,14 +1129,14 @@ if __name__ == "__main__":
         # When reprocessing all, we don't need to process new segments first
         # The compute_fft method will handle processing all existing segment files
         processed_segments = []  # Empty list since we're not processing new segments
+        has_new_segments = True  # treat as work to do
     else:
         # Process new segments
         print("=== Processing New Segments ===")
         processed_segments = fft.process_new_segments()
-        
-        if not processed_segments:
-            print("No new segments to process. Exiting.")
-            exit(0)
+        has_new_segments = len(processed_segments) > 0
+        if not has_new_segments:
+            print("No new segments to process. Will skip FFT computation and proceed to publishing.")
     
     # Prepare modes to process from control.json
     modes_to_process_raw = control.get("mode_to_process", [])
@@ -1106,15 +1160,19 @@ if __name__ == "__main__":
         output_a = f"output_a_{mode_code}.csv"
         output_f = f"output_f_{mode_code}.csv"
 
-        print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
-        df_raw = fft.compute_fft(
-            freq_min=freq_min,
-            freq_max=freq_max,
-            output_a=output_a,
-            output_f=output_f,
-            save_plots=control.get("save_plots", False),
-            reprocess_all=reprocess_all,
-        )
+        df_raw = None
+        if has_new_segments or reprocess_all:
+            print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+            df_raw = fft.compute_fft(
+                freq_min=freq_min,
+                freq_max=freq_max,
+                output_a=output_a,
+                output_f=output_f,
+                save_plots=control.get("save_plots", False),
+                reprocess_all=reprocess_all,
+            )
+        else:
+            print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")
         
         # Apply timestamp trend fitting to the generated output files
         if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
