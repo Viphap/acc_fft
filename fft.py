@@ -265,16 +265,30 @@ class FFT:
             if first_timestamp and last_timestamp:
                 print(f"   Time range: {first_timestamp} to {last_timestamp}")
         
-        # Estimate segments with validation
-        print(f"   Files per segment: {self.n_files}")
-        print(f"   Expected files per segment: {self.n_files}")
+        # Check 15-minute boundary alignment
+        start_file = self._find_15min_boundary_start(new_files)
+        if start_file:
+            start_timestamp = self._extract_timestamp_from_filename(start_file)
+            if start_timestamp:
+                print(f"   🎯 15-minute boundary start: {os.path.basename(start_file)} ({start_timestamp.strftime('%Y-%m-%d %H:%M:%S')})")
+                if start_timestamp.minute in [0, 15, 30, 45] and start_timestamp.second == 0:
+                    print(f"   ✅ Perfect 15-minute boundary alignment")
+                else:
+                    print(f"   ⚠️ Using closest available boundary")
+        
+        # Estimate intervals with validation
+        print(f"   Files per interval: {self.n_files} (target)")
+        print(f"   Processing all 15-minute intervals regardless of file count")
         
         estimated_segments = self._group_files_by_segments(new_files)
-        print(f"   Valid segments: {len(estimated_segments)}")
+        print(f"   Valid intervals: {len(estimated_segments)}")
         
-        # Show segment details
+        # Show interval details
         for i, segment in enumerate(estimated_segments):
-            print(f"     Segment {i+1}: {len(segment['files'])} files ({segment['start_time']} to {segment['end_time']})")
+            status = "✅" if segment.get('has_predicted_end', False) else "⚠️"
+            print(f"     Interval {i+1}: {status} {len(segment['files'])} files ({segment['start_time'].strftime('%H:%M:%S')} to {segment['end_time'].strftime('%H:%M:%S')})")
+            if not segment.get('has_predicted_end', False):
+                print(f"       Predicted: {segment.get('predicted_end_file', 'Unknown')}, Actual: {segment.get('actual_end_file', 'Unknown')}")
         
         print()
     
@@ -355,60 +369,148 @@ class FFT:
             return timestamp
         return None
     
+    def _find_15min_boundary_start(self, files):
+        """
+        Find the starting file that aligns with 15-minute boundaries (00, 15, 30, 45 minutes).
+        This ensures consistent 4 data points per hour.
+        """
+        if not files:
+            return None
+        
+        # Find the first file that starts at a 15-minute boundary
+        for file in files:
+            timestamp = self._extract_timestamp_from_filename(file)
+            if timestamp is None:
+                continue
+            
+            # Check if this file starts at a 15-minute boundary (00, 15, 30, 45 minutes)
+            if timestamp.minute in [0, 15, 30, 45] and timestamp.second == 0:
+                print(f"   🎯 Found 15-minute boundary start file: {os.path.basename(file)} ({timestamp.strftime('%Y-%m-%d %H:%M:%S')})")
+                return file
+        
+        # If no perfect boundary found, find the closest one
+        print(f"   ⚠️ No perfect 15-minute boundary found, using first available file: {os.path.basename(files[0])}")
+        return files[0]
+    
+    def _predict_interval_end_file(self, start_file, n_files):
+        """
+        Predict the end file for a 15-minute interval based on the start file and n_files.
+        Returns the predicted end filename.
+        """
+        start_timestamp = self._extract_timestamp_from_filename(start_file)
+        if not start_timestamp:
+            return None
+        
+        # Calculate the predicted end timestamp (n_files * 10 seconds later)
+        # Each file represents 10 seconds of data
+        predicted_end_timestamp = start_timestamp + timedelta(seconds=n_files * 10)
+        
+        # Format as filename
+        predicted_end_filename = f"daq_data_{predicted_end_timestamp.strftime('%Y%m%d_%H%M%S')}.csv"
+        return predicted_end_filename
+    
+    def _find_interval_files(self, start_file, all_files):
+        """
+        Find all files that belong to a 15-minute interval starting from start_file.
+        Returns the list of files for this interval.
+        """
+        start_timestamp = self._extract_timestamp_from_filename(start_file)
+        if not start_timestamp:
+            return []
+        
+        # Calculate the end of this 15-minute interval
+        interval_end = start_timestamp + timedelta(minutes=15)
+        
+        interval_files = []
+        for file in all_files:
+            file_timestamp = self._extract_timestamp_from_filename(file)
+            if file_timestamp and start_timestamp <= file_timestamp < interval_end:
+                interval_files.append(file)
+        
+        return interval_files
+    
     def _group_files_by_segments(self, files):
-        """Group files into segments based on n_files."""
+        """Group files into 15-minute intervals, ensuring boundary alignment and processing all intervals."""
         if not files:
             return []
         
+        print(f"📊 Processing files in 15-minute intervals for consistent 4 points per hour")
+        print(f"📊 Each interval will be processed regardless of file count")
+        
+        # Find the proper starting file that aligns with 15-minute boundaries
+        start_file = self._find_15min_boundary_start(files)
+        if not start_file:
+            print("   ❌ No valid starting file found")
+            return []
+        
+        # Find the index of the starting file
+        start_index = files.index(start_file)
+        aligned_files = files[start_index:]
+        
+        print(f"   📍 Starting from file {os.path.basename(start_file)} (index {start_index})")
+        print(f"   📄 Processing {len(aligned_files)} aligned files")
+        
         segments = []
-        current_segment = []
-        current_segment_start = None
+        current_file_index = 0
         
-        # Use n_files parameter for segment validation
-        expected_files_per_segment = self.n_files
-        
-        print(f"📊 Segment validation: expecting {expected_files_per_segment} files per segment")
-        
-        for file in files:
-            timestamp = self._extract_timestamp_from_filename_rounded(file)
-            if timestamp is None:
+        while current_file_index < len(aligned_files):
+            current_start_file = aligned_files[current_file_index]
+            current_start_timestamp = self._extract_timestamp_from_filename(current_start_file)
+            
+            if not current_start_timestamp:
+                current_file_index += 1
                 continue
-                
-            # Start new segment if this is the first file
-            if current_segment_start is None:
-                current_segment_start = timestamp
-                current_segment = [file]
+            
+            # Find all files in this 15-minute interval
+            interval_files = self._find_interval_files(current_start_file, aligned_files)
+            
+            if not interval_files:
+                current_file_index += 1
+                continue
+            
+            # Predict the ideal end file for this interval
+            predicted_end_file = self._predict_interval_end_file(current_start_file, self.n_files)
+            actual_end_file = interval_files[-1]
+            
+            # Check if we have the predicted end file
+            has_predicted_end = any(os.path.basename(f) == predicted_end_file for f in interval_files)
+            
+            # Create segment for this interval
+            segment = {
+                'files': interval_files,
+                'start_time': current_start_timestamp,
+                'end_time': self._extract_timestamp_from_filename(actual_end_file),
+                'predicted_end_file': predicted_end_file,
+                'actual_end_file': os.path.basename(actual_end_file),
+                'has_predicted_end': has_predicted_end
+            }
+            
+            segments.append(segment)
+            
+            # Log segment details
+            if has_predicted_end:
+                print(f"   ✅ Created interval segment: {len(interval_files)} files (predicted end found)")
             else:
-                # Add file to current segment
-                current_segment.append(file)
-                
-                # Check if current segment has enough files
-                if len(current_segment) >= expected_files_per_segment:
-                    segments.append({
-                        'files': current_segment,
-                        'start_time': current_segment_start,
-                        'end_time': self._extract_timestamp_from_filename_rounded(current_segment[-1])
-                    })
-                    print(f"   ✅ Created segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
-                    
-                    # Start new segment
-                    current_segment = []
-                    current_segment_start = None
-        
-        # Check if the last segment has enough files
-        if current_segment:
-            if len(current_segment) >= expected_files_per_segment:
-                segments.append({
-                    'files': current_segment,
-                    'start_time': current_segment_start,
-                    'end_time': self._extract_timestamp_from_filename_rounded(current_segment[-1])
-                })
-                print(f"   ✅ Created final segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
+                print(f"   ⚠️ Created interval segment: {len(interval_files)} files (using available end: {os.path.basename(actual_end_file)})")
+            print(f"      Time range: {current_start_timestamp.strftime('%H:%M:%S')} to {self._extract_timestamp_from_filename(actual_end_file).strftime('%H:%M:%S')}")
+            print(f"      Predicted end: {predicted_end_file}, Actual end: {os.path.basename(actual_end_file)}")
+            
+            # Move to the next 15-minute interval
+            # Find the next file that starts at a 15-minute boundary
+            next_interval_start = None
+            for i in range(current_file_index + 1, len(aligned_files)):
+                file_timestamp = self._extract_timestamp_from_filename(aligned_files[i])
+                if file_timestamp and file_timestamp.minute in [0, 15, 30, 45] and file_timestamp.second == 0:
+                    next_interval_start = i
+                    break
+            
+            if next_interval_start is not None:
+                current_file_index = next_interval_start
             else:
-                print(f"   ⚠️ Skipping incomplete final segment with {len(current_segment)} files (expected: {expected_files_per_segment})")
-                print(f"      Time range: {current_segment_start} to {self._extract_timestamp_from_filename_rounded(current_segment[-1])}")
+                # No more 15-minute boundaries, we're done
+                break
         
-        print(f"📊 Segment grouping complete: {len(segments)} valid segments created")
+        print(f"📊 Interval grouping complete: {len(segments)} 15-minute intervals created")
         return segments
     
     def _get_unprocessed_segments(self):
@@ -572,9 +674,36 @@ class FFT:
 
         return y_cleaned if return_cleaned else (trend, correlation, outliers)
 
+    def _check_timestamp_exists(self, timestamp, output_f, output_a):
+        """Check if a timestamp already exists in the output CSV files."""
+        try:
+            # Check frequency file
+            if os.path.exists(output_f):
+                existing_df = pd.read_csv(output_f, index_col=0)
+                existing_df.index = pd.to_datetime(existing_df.index)
+                if timestamp in existing_df.index:
+                    return True
+            
+            # Check amplitude file
+            if os.path.exists(output_a):
+                existing_df = pd.read_csv(output_a, index_col=0)
+                existing_df.index = pd.to_datetime(existing_df.index)
+                if timestamp in existing_df.index:
+                    return True
+            
+            return False
+        except Exception as e:
+            print(f"   ⚠️ Error checking timestamp existence: {e}")
+            return False
+
     def _append_segment_results_to_csv(self, segment_freq_data, segment_amp_data, timestamp, output_f, output_a):
         """Append a single segment's FFT results to the output CSV files immediately."""
         try:
+            # Check if this timestamp already exists to prevent duplicates
+            if self._check_timestamp_exists(timestamp, output_f, output_a):
+                print(f"   ⚠️ Timestamp {timestamp.strftime('%Y-%m-%d %H:%M:%S')} already exists in output files, skipping to prevent duplicates")
+                return False
+            
             # Append frequency data
             if segment_freq_data:
                 # Create a single-row DataFrame for this segment
@@ -620,9 +749,12 @@ class FFT:
                 df_to_save.index = df_to_save.index.strftime('%Y-%m-%d %H:%M:%S')
                 df_to_save.to_csv(output_a)
                 print(f"   💾 Appended amplitude data to {output_a}")
+            
+            return True
                 
         except Exception as e:
             print(f"   ❌ Error appending segment results to CSV: {e}")
+            return False
 
     def compute_fft(
         self,
@@ -834,7 +966,11 @@ class FFT:
             
             # Immediately append this segment's results to the output CSVs
             if segment_freq_data or segment_amp_data:
-                self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
+                data_added = self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
+                if not data_added:
+                    print(f"   ⚠️ Skipped adding data for {filename} (timestamp already exists)")
+            else:
+                print(f"   ⚠️ No valid data to append for {filename}")
         
         # Return summary of what was processed
         return True
