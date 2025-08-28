@@ -578,7 +578,7 @@ class FFT:
             # Append frequency data
             if segment_freq_data:
                 # Create a single-row DataFrame for this segment
-                freq_row = pd.DataFrame([segment_freq_data], index=[timestamp])
+                freq_row = pd.DataFrame([segment_freq_data], index=[timestamp+timedelta(hours=0, minutes=15, seconds=0)])
                 freq_row.index.name = "Timestamp"
                 
                 if os.path.exists(output_f):
@@ -1005,7 +1005,7 @@ class FFT:
                                 print(f"❌ MQTT reconnect failed: {reconnect_err}")
                                 break
                         # Round the timestamp to 15-minute interval for MQTT publishing
-                        rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index)) + timedelta(hours=0, minutes=15, seconds=0)
+                        rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index))
                         message = {
                             "ts": int(((rounded_timestamp - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
                             "values": {
