@@ -942,7 +942,7 @@ class FFT:
                 else:
                     print(f"⚠️ MQTT connect returned non-zero code: {reason_code}")
 
-            def _on_disconnect(client, userdata, reason_code, properties):
+            def _on_disconnect(client, userdata, flags, reason_code, properties):
                 print(f"⚠️ MQTT disconnected: {reason_code}")
 
             mqtt_client.on_connect = _on_connect
