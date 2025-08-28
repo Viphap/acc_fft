@@ -1007,7 +1007,7 @@ class FFT:
                         # Round the timestamp to 15-minute interval for MQTT publishing
                         rounded_timestamp = self._round_timestamp_to_15min(pd.to_datetime(index)) + timedelta(hours=0, minutes=15, seconds=0)
                         message = {
-                            "ts": int(((rounded_timestamp - timedelta(hours=6, minutes=45, seconds=0)).timestamp()) * 1000),
+                            "ts": int(((rounded_timestamp - timedelta(hours=7, minutes=0, seconds=0)).timestamp()) * 1000),
                             "values": {
                                 "timestamp": rounded_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                                 **{col: float(row[col]) for col in row.index},
