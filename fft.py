@@ -22,6 +22,15 @@ class FFT:
             file_batches  # Number of batches of 30 files to fetch (None for infinite)
         )
         self.n_files = n_files
+        # Minimum threshold to consider data stream is still active
+        # If fewer than this many files are available, consider the data stream stopped
+        self.min_files_threshold = max(5, int(self.n_files * 0.1))  # At least 5 files or 10% of n_files
+        
+        print(f"📊 Processing thresholds set:")
+        print(f"   • Target files per interval: {self.n_files} (complete 15-minute interval)")
+        print(f"   • Minimum files for processing: {self.min_files_threshold} (below this = data stream stopped)")
+        print(f"   • Partial interval processing: {self.min_files_threshold} to {self.n_files-1} files")
+        
         os.makedirs(os.path.join(in_dir, "raw"), exist_ok=True)
         self.filter_filenames = []
         # Track last successfully downloaded filename in this run
@@ -30,6 +39,7 @@ class FFT:
         # Note: This class now includes continuous interval checking to ensure
         # that only files with continuous 10-second intervals are processed,
         # preventing broken/discrete data from being included in the analysis.
+
 
     def analyze_column_compatibility(self, file_list):
         """
@@ -143,12 +153,12 @@ class FFT:
     def check_continuous_intervals(self, files, expected_interval_seconds=10, file_dir=None):
         """
         Check if files have continuous time intervals and return only continuous chunks.
-        Now includes time jump detection and correction.
+        Optimized for speed by skipping time jump detection for better performance.
         
         Args:
             files: List of filenames to check
             expected_interval_seconds: Expected interval between files in seconds (default: 10)
-            file_dir: Directory containing the files (optional, for time jump detection)
+            file_dir: Directory containing the files (optional, unused for speed)
             
         Returns:
             List of continuous file chunks, where each chunk is a list of files with continuous timestamps
@@ -156,18 +166,15 @@ class FFT:
         if not files:
             return []
         
-        # First, detect and correct any time jumps
-        corrected_timestamps = self.detect_and_correct_time_jumps(files, file_dir)
+        # Skip time jump detection for performance - use basic timestamp extraction
+        # Time jump detection was causing major slowdown due to os.stat() calls
         
-        # Extract timestamps and sort files using corrected timestamps
+        # Extract timestamps and sort files (fast method - no file I/O)
         file_timestamps = []
         for file in files:
             try:
-                # Use corrected timestamp if available, otherwise fall back to basic extraction
-                if file in corrected_timestamps:
-                    timestamp = corrected_timestamps[file]
-                else:
-                    timestamp = self.extract_timestamp_for_sorting(file)
+                # Use fast timestamp extraction directly from filename
+                timestamp = self.extract_timestamp_for_sorting(file)
                 file_timestamps.append((file, timestamp))
             except Exception as e:
                 print(f"   ⚠️ Could not extract timestamp from {file}: {e}")
@@ -196,32 +203,16 @@ class FFT:
                     # Not continuous - save current chunk and start new one
                     if len(current_chunk) >= 2:  # Only keep chunks with at least 2 files
                         continuous_chunks.append(current_chunk)
-                        # Calculate time span for this chunk
-                        chunk_start = file_timestamps[i-len(current_chunk)][1]
-                        chunk_end = file_timestamps[i-1][1]
-                        chunk_duration = (chunk_end - chunk_start).total_seconds()
-                        print(f"   📊 Found continuous chunk: {len(current_chunk)} files, "
-                              f"span: {chunk_start.strftime('%H:%M:%S')} to {chunk_end.strftime('%H:%M:%S')} "
-                              f"({chunk_duration:.0f}s)")
                     current_chunk = [file]
         
         # Don't forget the last chunk
         if len(current_chunk) >= 2:
             continuous_chunks.append(current_chunk)
-            # Calculate time span for the last chunk
-            chunk_start = file_timestamps[len(file_timestamps)-len(current_chunk)][1]
-            chunk_end = file_timestamps[-1][1]
-            chunk_duration = (chunk_end - chunk_start).total_seconds()
-            print(f"   📊 Found continuous chunk: {len(current_chunk)} files, "
-                  f"span: {chunk_start.strftime('%H:%M:%S')} to {chunk_end.strftime('%H:%M:%S')} "
-                  f"({chunk_duration:.0f}s)")
         
-        # Print summary of all chunks
+        # Print concise summary only
         if continuous_chunks:
             total_files = sum(len(chunk) for chunk in continuous_chunks)
-            print(f"   📋 Summary: Found {len(continuous_chunks)} continuous chunks with {total_files} total files")
-            for i, chunk in enumerate(continuous_chunks):
-                print(f"      Chunk {i+1}: {len(chunk)} files")
+            print(f"   📋 Found {len(continuous_chunks)} continuous chunks with {total_files} total files")
         else:
             print(f"   ⚠️ No continuous chunks found")
         
@@ -295,11 +286,12 @@ class FFT:
                     print(f"      Time span: {chunk_start.strftime('%Y-%m-%d %H:%M:%S')} to {chunk_end.strftime('%Y-%m-%d %H:%M:%S')}")
                     print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
                     
-                    # Check if we have enough files for processing
+                    # Check file count and provide appropriate messaging
                     if len(self.filter_filenames) < self.n_files:
-                        print(f"   ⚠️ Warning: Only {len(self.filter_filenames)} continuous files found, need {self.n_files}")
-                        if self.file_batches is not None:
-                            print(f"   ⚠️ This may result in incomplete processing")
+                        interval_completeness = (len(self.filter_filenames) / self.n_files) * 100
+                        print(f"   📊 Partial interval: {len(self.filter_filenames)} continuous files found (target: {self.n_files})")
+                        print(f"   ⏰ This represents {interval_completeness:.1f}% of a complete 15-minute interval")
+                        print(f"   ✅ Processing will continue with available data")
                 else:
                     print(f"   ⚠️ No continuous chunks found, cannot process")
                     self.filter_filenames = []
@@ -367,8 +359,10 @@ class FFT:
                         print(f"      Duration: {chunk_duration:.0f} seconds ({chunk_duration/60:.1f} minutes)")
                         
                     if self.file_batches is not None and len(chosen_files) < self.n_files:
-                        print(f"   ⚠️ Warning: Only {len(chosen_files)} continuous files available, need {self.n_files}")
-                        print(f"   ⚠️ This may result in incomplete processing")
+                        interval_completeness = (len(chosen_files) / self.n_files) * 100
+                        print(f"   📊 Partial interval: {len(chosen_files)} continuous files available (target: {self.n_files})")
+                        print(f"   ⏰ This represents {interval_completeness:.1f}% of a complete 15-minute interval")
+                        print(f"   ✅ Processing will continue with available data")
                 else:
                     print(f"   ⚠️ No continuous chunks found in newer files")
                     self.filter_filenames = []
@@ -1129,10 +1123,273 @@ class FFT:
         
         return chunks
 
+    def find_15min_boundary_start(self, timestamp):
+        """
+        Find the nearest 15-minute boundary start time (00, 15, 30, 45 minutes)
+        that is at or before the given timestamp.
+        
+        Args:
+            timestamp: datetime object
+            
+        Returns:
+            datetime: The 15-minute boundary start time
+        """
+        dt = pd.to_datetime(timestamp)
+        minutes = dt.minute
+        
+        if minutes < 15:
+            boundary_minutes = 0
+        elif minutes < 30:
+            boundary_minutes = 15
+        elif minutes < 45:
+            boundary_minutes = 30
+        else:
+            boundary_minutes = 45
+        
+        return dt.replace(minute=boundary_minutes, second=0, microsecond=0)
+    
+    def find_interval_data_files(self, target_boundary_time, all_files):
+        """
+        Find data files that correspond to a specific 15-minute interval starting at target_boundary_time.
+        For example, if target_boundary_time is 10:00:00, find files from 10:00:00 to 10:14:50.
+        
+        Args:
+            target_boundary_time: datetime object representing the start of a 15-minute interval 
+                                 (should be at 00, 15, 30, or 45 minutes)
+            all_files: list of all available data files
+            
+        Returns:
+            list: Files that fall within the target 15-minute interval, sorted by timestamp
+        """
+        interval_end = target_boundary_time + timedelta(minutes=15)
+        interval_files = []
+        
+        print(f"   🎯 Searching for interval: {target_boundary_time.strftime('%H:%M:%S')} to {interval_end.strftime('%H:%M:%S')}")
+        
+        for file in all_files:
+            try:
+                file_timestamp = self.extract_timestamp_for_sorting(file)
+                
+                # Check if file falls within the target interval
+                if target_boundary_time <= file_timestamp < interval_end:
+                    interval_files.append(file)
+                    
+            except Exception as e:
+                continue
+                
+        # Sort by timestamp
+        interval_files.sort(key=lambda x: self.extract_timestamp_for_sorting(x))
+        
+        if interval_files:
+            actual_start = self.extract_timestamp_for_sorting(interval_files[0])
+            actual_end = self.extract_timestamp_for_sorting(interval_files[-1])
+            print(f"   📊 Found {len(interval_files)} files in interval")
+            print(f"      • Actual data range: {actual_start.strftime('%H:%M:%S')} to {actual_end.strftime('%H:%M:%S')}")
+            print(f"      • Expected {self.n_files} files for complete interval")
+        else:
+            print(f"   ⚠️ No files found for interval {target_boundary_time.strftime('%H:%M:%S')}-{interval_end.strftime('%H:%M:%S')}")
+            
+        return interval_files
+    
+    def find_next_unprocessed_interval(self, all_files):
+        """
+        Find the next 15-minute interval that has data files available for processing.
+        This scans available data files and finds intervals with sufficient data,
+        prioritizing earlier intervals to ensure proper chronological processing.
+        
+        Args:
+            all_files: list of all available data files
+            
+        Returns:
+            tuple: (boundary_start_time, interval_files) for the next processable interval
+        """
+        if not all_files:
+            return None, []
+            
+        # Sort all files by timestamp to find the time range
+        sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+        earliest_file_time = self.extract_timestamp_for_sorting(sorted_files[0])
+        latest_file_time = self.extract_timestamp_for_sorting(sorted_files[-1])
+        
+        print(f"   📅 Available data range: {earliest_file_time.strftime('%Y-%m-%d %H:%M:%S')} to {latest_file_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        
+        # Start from the first possible 15-minute boundary
+        current_boundary = self.find_15min_boundary_start(earliest_file_time)
+        
+        print(f"   🔍 Scanning for processable 15-minute intervals...")
+        
+        # Search through all possible 15-minute intervals in the data range
+        while current_boundary <= latest_file_time:
+            interval_files = self.find_interval_data_files(current_boundary, all_files)
+            
+            # Check if this interval has sufficient data
+            if len(interval_files) >= self.min_files_threshold:
+                interval_end = current_boundary + timedelta(minutes=15)
+                completeness = (len(interval_files) / self.n_files) * 100
+                
+                print(f"   ✅ Selected interval: {current_boundary.strftime('%H:%M:%S')}-{interval_end.strftime('%H:%M:%S')}")
+                print(f"      • Files available: {len(interval_files)}")
+                print(f"      • Completeness: {completeness:.1f}% of target {self.n_files} files")
+                
+                return current_boundary, interval_files
+            elif len(interval_files) > 0:
+                print(f"   ⚠️ Skipping interval {current_boundary.strftime('%H:%M:%S')} ({len(interval_files)} files < {self.min_files_threshold} minimum)")
+            
+            # Move to next 15-minute boundary
+            current_boundary += timedelta(minutes=15)
+            
+        print(f"   ❌ No processable intervals found in available data range")
+        return None, []
+    
+    def find_next_unprocessed_interval_after_tracking(self, all_files, last_processed_file):
+        """
+        Find the next 15-minute interval that should be processed after the last processed file,
+        ensuring exact interval boundaries.
+        
+        Args:
+            all_files: list of all available data files
+            last_processed_file: filename of the last processed file (from tracking)
+            
+        Returns:
+            tuple: (boundary_start_time, interval_files) for the next interval to process
+        """
+        if not all_files:
+            return None, []
+        
+        # Sort all files by timestamp to find the time range
+        sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
+        earliest_file_time = self.extract_timestamp_for_sorting(sorted_files[0])
+        latest_file_time = self.extract_timestamp_for_sorting(sorted_files[-1])
+        
+        print(f"   📅 Available data range: {earliest_file_time.strftime('%Y-%m-%d %H:%M:%S')} to {latest_file_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        
+        # Determine starting point based on tracking
+        if last_processed_file:
+            try:
+                # Last processed file is now a segment filename (represents interval end time)
+                last_processed_time = self.extract_timestamp_for_sorting(last_processed_file)
+                print(f"   🎯 Last processed segment: {last_processed_file}")
+                print(f"   🎯 Last processed interval end time: {last_processed_time.strftime('%Y-%m-%d %H:%M:%S')}")
+                
+                # Since segment filename represents the END of an interval,
+                # the next interval should start immediately after this time
+                current_boundary = last_processed_time
+                
+                # Ensure we're on a proper 15-minute boundary
+                current_boundary = self.find_15min_boundary_start(current_boundary)
+                if current_boundary < last_processed_time:
+                    current_boundary += timedelta(minutes=15)
+                    
+            except Exception as e:
+                print(f"   ⚠️ Could not parse last processed segment time, starting from beginning: {e}")
+                current_boundary = self.find_15min_boundary_start(earliest_file_time)
+        else:
+            # No tracking file, start from the beginning
+            print(f"   📍 No tracking found, starting from first available data")
+            current_boundary = self.find_15min_boundary_start(earliest_file_time)
+        
+        print(f"   🔍 Searching for intervals starting from: {current_boundary.strftime('%H:%M:%S')}")
+        
+        # Search for the next processable 15-minute interval
+        while current_boundary <= latest_file_time:
+            interval_files = self.find_interval_data_files(current_boundary, all_files)
+            
+            # Check if this interval has sufficient data
+            if len(interval_files) >= self.min_files_threshold:
+                interval_end = current_boundary + timedelta(minutes=15)
+                completeness = (len(interval_files) / self.n_files) * 100
+                
+                print(f"   ✅ Found next interval: {current_boundary.strftime('%H:%M:%S')}-{interval_end.strftime('%H:%M:%S')}")
+                print(f"      • Files available: {len(interval_files)}")
+                print(f"      • Completeness: {completeness:.1f}% of target {self.n_files} files")
+                
+                return current_boundary, interval_files
+            elif len(interval_files) > 0:
+                print(f"   ⚠️ Skipping interval {current_boundary.strftime('%H:%M:%S')} ({len(interval_files)} files < {self.min_files_threshold} minimum)")
+            
+            # Move to next 15-minute boundary
+            current_boundary += timedelta(minutes=15)
+            
+        print(f"   ❌ No processable intervals found after last processed point")
+        return None, []
+    
+    def file_check_interval_based_with_tracking(self):
+        """
+        Find files for processing based on 15-minute intervals, respecting process tracking.
+        This method:
+        1. Checks process tracking to see where we left off
+        2. Finds the next unprocessed 15-minute interval boundary after that point
+        3. Selects files for the exact interval (00-14:59, 15-29:59, etc.)
+        """
+        print(f"📋 Interval-based file selection with process tracking")
+        
+        # Get all available files
+        if not hasattr(self, 'files') or not self.files:
+            print(f"   ❌ No files available for processing")
+            self.filter_filenames = []
+            return
+            
+        print(f"   📊 Analyzing {len(self.files)} available files for interval boundaries")
+        
+        # Check process tracking to determine starting point
+        tracking_path = os.path.join(self.in_dir, "process_tracking.txt")
+        last_processed_file = None
+        
+        if os.path.exists(tracking_path):
+            with open(tracking_path, "r") as f:
+                last_processed_file = f.readline().strip()
+            if last_processed_file:
+                print(f"   📅 Last processed file from tracking: {last_processed_file}")
+        
+        # Find the next unprocessed interval after the tracking point
+        boundary_time, interval_files = self.find_next_unprocessed_interval_after_tracking(
+            self.files, last_processed_file
+        )
+        
+        if boundary_time is None or not interval_files:
+            print(f"   ❌ No processable intervals found after last processed point")
+            self.filter_filenames = []
+            return
+            
+        # Convert basenames to full paths
+        self.filter_filenames = []
+        for filename in interval_files:
+            file_path = self.find_file_in_raw_directory(filename)
+            if file_path:
+                self.filter_filenames.append(file_path)
+            else:
+                print(f"   ⚠️ Could not find file: {filename}")
+        
+        if self.filter_filenames:
+            interval_start = boundary_time
+            interval_end = boundary_time + timedelta(minutes=15)
+            
+            print(f"   ✅ Selected interval: {interval_start.strftime('%H:%M:%S')} to {interval_end.strftime('%H:%M:%S')}")
+            print(f"   📊 Files selected: {len(self.filter_filenames)} (target: {self.n_files})")
+            
+            # Limit to n_files if we have more than needed
+            if len(self.filter_filenames) > self.n_files:
+                print(f"   ✂️ Limiting to first {self.n_files} files for complete interval")
+                self.filter_filenames = self.filter_filenames[:self.n_files]
+            
+            # Show completeness information
+            completeness = (len(self.filter_filenames) / self.n_files) * 100
+            if completeness >= 100:
+                print(f"   ✅ Complete interval: {completeness:.1f}% ({len(self.filter_filenames)}/{self.n_files} files)")
+            elif completeness >= 80:
+                print(f"   ⚠️ Near-complete interval: {completeness:.1f}% ({len(self.filter_filenames)}/{self.n_files} files)")
+            else:
+                print(f"   ⚠️ Partial interval: {completeness:.1f}% ({len(self.filter_filenames)}/{self.n_files} files)")
+        else:
+            print(f"   ❌ No valid file paths found for selected interval")
+    
     def select_continuous_n_files(self, continuous_chunks):
         """
-        Select exactly n_files from continuous chunks, prioritizing the earliest chunk
-        that can satisfy the requirement.
+        Select exactly n_files from continuous chunks, prioritizing 15-minute boundary alignment
+        and the earliest chunk that can satisfy the requirement.
+        
+        For 15-minute intervals with 10-second files, this should select files that span
+        exactly 15 minutes (90 files) starting from proper boundaries (00, 15, 30, 45 minutes).
         
         Args:
             continuous_chunks: List of continuous file chunks
@@ -1152,16 +1409,94 @@ class FFT:
             print(f"   ♾️ Infinite mode: selected chunk with {len(largest_chunk)} files")
             return largest_chunk
         
-        # In batch mode, find the earliest chunk with at least n_files
+        print(f"   🎯 15-Minute Boundary Analysis:")
+        print(f"   📊 Target: {self.n_files} files for 15-minute interval (10-second intervals)")
+        
+        # In batch mode, find the best chunk that aligns with 15-minute boundaries
+        best_chunk = None
+        best_score = -1  # Higher score = better alignment
+        
+        for i, chunk in enumerate(sorted_chunks):
+            if len(chunk) >= self.n_files:
+                chunk_start_time = self.extract_timestamp_for_sorting(chunk[0])
+                
+                # Check if chunk starts at or can be aligned to 15-minute boundary
+                boundary_start = self.find_15min_boundary_start(chunk_start_time)
+                time_diff_to_boundary = (chunk_start_time - boundary_start).total_seconds()
+                
+                # Calculate how many files we'd need to skip to align to boundary
+                files_to_skip = int(time_diff_to_boundary / 10) if time_diff_to_boundary >= 0 else 0
+                
+                # Check if we have enough files after skipping to boundary
+                available_after_alignment = len(chunk) - files_to_skip
+                
+                if available_after_alignment >= self.n_files:
+                    # Calculate score: prefer exact boundary alignment, then earliest time
+                    if time_diff_to_boundary == 0:
+                        score = 1000  # Perfect boundary alignment
+                    else:
+                        score = 500 - time_diff_to_boundary  # Closer to boundary is better
+                    
+                    if score > best_score:
+                        best_chunk = chunk[files_to_skip:files_to_skip + self.n_files]  # Take exactly n_files from boundary
+                        best_score = score
+                        print(f"   📋 Selected chunk {i+1}: {len(chunk)} files (complete interval, score: {score})")
+                elif available_after_alignment > 0:
+                    # Consider partial intervals with boundary alignment
+                    if time_diff_to_boundary == 0:
+                        score = 800  # Good boundary alignment, but partial interval
+                    else:
+                        score = 300 - time_diff_to_boundary  # Partial interval, prefer closer to boundary
+                    
+                    if score > best_score:
+                        best_chunk = chunk[files_to_skip:]  # Take all available files from boundary
+                        best_score = score
+                        print(f"   📋 Selected chunk {i+1}: {len(chunk)} files (partial interval, score: {score})")
+        
+        if best_chunk is not None:
+            start_time = self.extract_timestamp_for_sorting(best_chunk[0])
+            end_time = self.extract_timestamp_for_sorting(best_chunk[-1])
+            duration_minutes = (end_time - start_time).total_seconds() / 60
+            
+            if len(best_chunk) == self.n_files:
+                print(f"   ✅ Selected chunk with perfect 15-minute alignment:")
+                print(f"      • Files: {len(best_chunk)} (complete {self.n_files}-file interval)")
+            else:
+                interval_completeness = (len(best_chunk) / self.n_files) * 100
+                print(f"   ✅ Selected chunk with boundary alignment:")
+                print(f"      • Files: {len(best_chunk)} ({interval_completeness:.1f}% of {self.n_files}-file target)")
+            print(f"      • Time range: {start_time.strftime('%H:%M:%S')} to {end_time.strftime('%H:%M:%S')}")
+            print(f"      • Duration: {duration_minutes:.1f} minutes")
+            print(f"      • Start boundary check: {start_time.minute % 15 == 0 and start_time.second == 0}")
+            
+            return best_chunk
+        
+        # Fallback 1: If no boundary-aligned chunk found, try chunks with at least n_files
         for chunk in sorted_chunks:
             if len(chunk) >= self.n_files:
                 selected_chunk = chunk[:self.n_files]  # Take exactly n_files
-                print(f"   📦 Batch mode: selected exactly {len(selected_chunk)} files from chunk with {len(chunk)} files")
+                print(f"   ⚠️ Fallback: Using {len(selected_chunk)} files (no boundary alignment)")
                 return selected_chunk
         
-        # If no chunk has n_files, return None to skip this batch
-        max_available = max(len(chunk) for chunk in sorted_chunks)
-        print(f"   ⚠️ No chunk has {self.n_files} files (max available: {max_available})")
+        # Fallback 2: If no chunk has n_files, check if we have meaningful data
+        if sorted_chunks:
+            largest_chunk = max(sorted_chunks, key=len)
+            max_available = len(largest_chunk)
+            
+            # Check if we have at least minimum threshold for meaningful processing
+            if max_available >= self.min_files_threshold:
+                print(f"   ⚠️ Processing partial interval: {max_available} files (~{(max_available * 10 / 60):.1f} min)")
+                return largest_chunk
+            else:
+                # Below minimum threshold - indicates data stream may have stopped
+                print(f"   ❌ Insufficient data for meaningful processing")
+                print(f"      • Available files: {max_available}")
+                print(f"      • Minimum threshold: {self.min_files_threshold}")
+                print(f"      • This indicates data stream may have stopped")
+                return None
+        
+        # No chunks available at all
+        print(f"   ❌ No continuous chunks available - data stream appears stopped")
         return None
 
     def download_all_raw_data(self, credentials, raw_dir="raw", max_files_per_hour=None):
@@ -1652,19 +1987,28 @@ class FFT:
 
     def process_only_mode(self, control, modes_to_process):
         """
-        Process-only mode: Process existing files in data folder without fetching new ones.
-        Uses the same logic as normal processing but works with existing files.
+        Process-only mode: Process existing files in local raw directory without any remote operations.
+        This mode works ONLY with files already downloaded locally and does not make any FTP connections.
+        
+        Features:
+        - Works only with locally existing files in raw directory
+        - No FTP connections or remote file checking
+        - Uses interval-based processing to find proper 15-minute boundaries
+        - Processes data regardless of tracking files (finds actual interval data)
         
         Args:
             control: Control configuration dictionary
             modes_to_process: List of mode codes to process
             
         Returns:
-            bool: True if processing was successful, False otherwise
+            bool/str: True if processing was successful, "no_data" if no new intervals found, False if error/stream stopped
         """
-        print(f"⚙️ PROCESS-ONLY MODE: Processing existing files without fetching new ones")
+        print(f"⚙️ PROCESS-ONLY MODE: Processing existing local files (no remote connections)")
+        print(f"   📂 Scanning local raw directory only")
+        print(f"   🚫 FTP connections disabled for this mode")
         
         # Get all CSV files from raw directory (including time-organized subdirectories)
+        # NOTE: This mode works ONLY with locally existing files - no remote operations
         raw_dir = os.path.join(self.in_dir, "raw") + os.sep
         if not os.path.exists(raw_dir):
             print(f"❌ Raw directory not found: {raw_dir}")
@@ -1688,34 +2032,60 @@ class FFT:
         
         # Remove duplicates (in case same filename exists in multiple subdirectories)
         all_raw_files = list(set(all_raw_files))
-        print(f"📋 Found {len(all_raw_files)} CSV files in raw directory (including time-organized subdirectories)")
+        print(f"📋 Found {len(all_raw_files)} locally existing CSV files")
+        print(f"   📂 Including files from time-organized subdirectories")
+        print(f"   🎯 Finding proper 15-minute interval boundaries in existing data")
         
-        # Set self.files to existing files for the file_check logic
+        # Set self.files to existing files for the interval-based logic
         self.files = all_raw_files
         
-        # Use the existing file_check logic to determine what to process
-        # This will set self.filter_filenames appropriately based on process_tracking.txt
-        self.file_check(use_download_tracking=False)
+        # Use interval-based file selection WITH process tracking
+        # This will find the next unprocessed 15-minute interval boundary after the last processed point
+        # and select files for the exact interval (00-14:59, 15-29:59, etc.)
+        self.file_check_interval_based_with_tracking()
         
         if not self.filter_filenames:
-            print(f"ℹ️ No new files to process based on tracking")
-            return True
+            print(f"ℹ️ No processable intervals found - all intervals may have been processed or insufficient data")
+            return "no_data"  # Indicates no new data to process
         
-        # Enforce exact file count requirement for processing
-        if len(self.filter_filenames) != self.n_files:
-            print(f"⚠️ Skipping processing: need exactly {self.n_files} files, found {len(self.filter_filenames)}")
-            print(f"   Waiting for enough continuous files to accumulate before processing")
-            return True
+        # Check if we have meaningful data (above minimum threshold)
+        if len(self.filter_filenames) < self.min_files_threshold:
+            print(f"❌ Insufficient data for meaningful processing")
+            print(f"   • Available files: {len(self.filter_filenames)}")
+            print(f"   • Minimum threshold: {self.min_files_threshold}")
+            print(f"   • This indicates data stream has stopped - exiting process")
+            return False
         
+        # Process available files (flexible interval processing above threshold)
         print(f"✅ Selected {len(self.filter_filenames)} files for processing")
+        if len(self.filter_filenames) < self.n_files:
+            print(f"   📊 Processing partial interval: {len(self.filter_filenames)} files (target: {self.n_files})")
+            print(f"   ⏰ This represents ~{(len(self.filter_filenames) * 10 / 60):.1f} minutes of data")
+        elif len(self.filter_filenames) == self.n_files:
+            print(f"   ✅ Processing complete 15-minute interval: {len(self.filter_filenames)} files")
+        else:
+            print(f"   📊 Processing extended interval: {len(self.filter_filenames)} files (>{self.n_files})")
+            print(f"   ⏰ This represents ~{(len(self.filter_filenames) * 10 / 60):.1f} minutes of data")
         
         # Process the selected files
         try:
-            # Merge files
+            # Merge files 
             start_time, end_time = self.merge_files(preserve_existing=True, time_shift=control["time_shift"])
             print(f"✅ Files merged successfully: {start_time} to {end_time}")
             
-            # Process each mode
+            # Find the newest segment file (the one just created)
+            segment_dir = os.path.join(self.in_dir, "segment")
+            all_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
+            if not all_segments:
+                print("❌ No segment files found after merge")
+                return False
+                
+            # Get the most recently created segment file
+            all_segments.sort()  # Sort by filename (which includes timestamp)
+            created_segment = all_segments[-1]  # Latest by timestamp
+            print(f"📁 Processing newest segment file: {created_segment}")
+            
+            # Process each mode using only the newly created segment
             for mode_code in modes_to_process:
                 mode_cfg = control.get("mode", {}).get(mode_code)
                 if not mode_cfg:
@@ -1737,6 +2107,7 @@ class FFT:
                     reprocess_all=control.get("reprocess_all", False),
                     control=control,
                     mode_code=mode_code,
+                    specific_segment=created_segment,
                 )
                 
                 # Apply timestamp trend fitting
@@ -1774,40 +2145,50 @@ class FFT:
         
         return None
 
-    def update_process_tracking(self, last_processed_file):
+    def update_process_tracking(self, last_processed_segment):
         """
-        Update process tracking file with the last successfully processed file.
+        Update process_tracking.txt with the last successfully processed segment.
+        This file stores the segment filename (which represents an interval) to enable
+        proper continuation from the next interval boundary.
         
         Args:
-            last_processed_file: Name of the last file that was successfully processed
+            last_processed_segment: Name of the last segment file that was successfully processed
         """
-        tracking_path = self.in_dir + "process_tracking.txt"
+        tracking_path = os.path.join(self.in_dir, "process_tracking.txt")
         with open(tracking_path, "w") as f:
-            f.write(f"{last_processed_file}\n")
-        print(f"📝 Updated process tracking with successfully processed file: {last_processed_file}")
+            f.write(f"{last_processed_segment}\n")
+        print(f"📝 Updated process_tracking.txt with successfully processed segment: {last_processed_segment}")
 
     def round_to_15min(self, timestamp):
         """
-        Round timestamp to nearest 15-minute interval (4 timestamps per hour: 00, 15, 30, 45)
+        Round timestamp to the NEXT 15-minute interval (ceiling rounding)
+        This ensures that data from 00:00-14:59 gets timestamp 15:00, etc.
         
         Args:
             timestamp: pandas Timestamp or datetime object
             
         Returns:
-            pandas Timestamp: Rounded timestamp
+            pandas Timestamp: Ceiling-rounded timestamp to next 15-minute interval
         """
         dt = pd.to_datetime(timestamp)
-        # Round to nearest 15-minute interval
+        
+        # Calculate the ceiling to next 15-minute interval
         minutes = dt.minute
-        if minutes < 7.5:
-            rounded_minutes = 0
-        elif minutes < 22.5:
+        seconds = dt.second
+        microseconds = dt.microsecond
+        
+        # If we're exactly at a 15-minute boundary with no seconds/microseconds, don't round up
+        if minutes % 15 == 0 and seconds == 0 and microseconds == 0:
+            return dt.replace(second=0, microsecond=0)
+        
+        # Calculate the next 15-minute boundary
+        if minutes < 15:
             rounded_minutes = 15
-        elif minutes < 37.5:
+        elif minutes < 30:
             rounded_minutes = 30
-        elif minutes < 52.5:
+        elif minutes < 45:
             rounded_minutes = 45
-        else:
+        else:  # minutes >= 45
             rounded_minutes = 0
             dt = dt + pd.Timedelta(hours=1)
         
@@ -1841,6 +2222,24 @@ class FFT:
 
         return y_cleaned if return_cleaned else (trend, correlation, outliers)
 
+    def get_already_processed_segments(self, output_f, output_a):
+        """
+        Since we're now using process_tracking.txt for segment names and processing
+        only the newest segment per run, this function is simplified.
+        In the new approach, we don't need complex segment tracking since each run
+        processes exactly one new segment.
+        
+        Args:
+            output_f: Frequency output file path  
+            output_a: Amplitude output file path
+            
+        Returns:
+            set: Empty set (not used in simplified approach)
+        """
+        # In the simplified approach with specific_segment parameter,
+        # this function is not needed since we process only the newest segment
+        return set()
+
     def compute_fft(
         self,
         sampling_rate=100,
@@ -1853,6 +2252,7 @@ class FFT:
         control=None,
         mode_code=None,
         batch_number=None,
+        specific_segment=None,
     ):
         """
         Compute FFT analysis on segment files.
@@ -1883,15 +2283,30 @@ class FFT:
             print("No CSV files found in segment directory.")
             return None
 
-        # Determine which files to process based on reprocess_all flag
-        if reprocess_all:
-            # Process all files
+        # Determine which files to process
+        if specific_segment:
+            # Process only the specified segment file
+            if specific_segment in all_csv_files:
+                files_to_process = [specific_segment]
+                print(f"Processing specific segment: {specific_segment}")
+            else:
+                print(f"❌ Specified segment {specific_segment} not found in segment directory")
+                return None
+        elif reprocess_all:
+            # Process all files (reprocess everything)
             files_to_process = all_csv_files
-            print("Processing all segment files (will append to existing output files)")
+            print("Processing all segment files (reprocess_all=True)")
         else:
-            # Process only the latest (most recent) segment file
-            files_to_process = [all_csv_files[-1]]  # Last file in sorted list is the latest
-            print(f"Processing only the latest segment file: {files_to_process[0]}")
+            # Process only new segment files that haven't been processed yet
+            processed_files = self.get_already_processed_segments(output_f, output_a)
+            unprocessed_files = [f for f in all_csv_files if f not in processed_files]
+            
+            if unprocessed_files:
+                files_to_process = unprocessed_files
+                print(f"Processing {len(unprocessed_files)} new segment files (skipping {len(processed_files)} already processed)")
+            else:
+                print("All segment files have already been processed")
+                return None
 
         # Initialize a dictionary to store the results
         fft_results = {}
@@ -2070,13 +2485,66 @@ class FFT:
         df.index.name = "Timestamp"
 
         # Clean up index names (remove '.csv' and replace '_' with '/' and '-' with ':')
-        df.index = (pd.to_datetime(
+        original_timestamps = pd.to_datetime(
             df.index.str.replace(".csv", "", regex=False).str.replace("_", " "),
             format="%Y-%m-%d %H-%M-%S",
-        ) + timedelta(hours=7, minutes=0, seconds=0))
+        ) + timedelta(hours=7, minutes=0, seconds=0)
         
-        # Apply timestamp rounding to 15-minute intervals
-        df.index = df.index.map(self.round_to_15min)
+        df.index = original_timestamps
+        
+        # Log the time range being processed (before rounding)
+        if not df.empty:
+            data_start_time = df.index.min()
+            data_end_time = df.index.max()
+            data_duration_minutes = (data_end_time - data_start_time).total_seconds() / 60
+            
+            print(f"\n🕒 Interval Processing Details:")
+            print(f"   📅 Data time range: {data_start_time.strftime('%Y-%m-%d %H:%M:%S')} to {data_end_time.strftime('%Y-%m-%d %H:%M:%S')}")
+            print(f"   ⏱️ Duration: {data_duration_minutes:.1f} minutes ({len(df)} data points)")
+            print(f"   📊 Target for complete 15-min interval: {self.n_files} files (15 min × 60 sec ÷ 10 sec per file)")
+            print(f"   ✅ Actual files processed: {len(df)} files")
+            
+            # Calculate interval completeness
+            interval_completeness = (len(df) / self.n_files) * 100
+            
+            # Validate file count for intervals (flexible validation)
+            if len(df) == self.n_files:
+                print(f"   ✅ Complete interval: Exactly {self.n_files} files processed (100% complete)")
+            elif len(df) > self.n_files:
+                print(f"   📊 Extended interval: {len(df)} files processed ({interval_completeness:.1f}% of target)")
+                print(f"   ⏰ This represents ~{data_duration_minutes:.1f} minutes of data")
+            elif len(df) >= self.n_files * 0.8:  # 80% or more
+                print(f"   ⚠️ Near-complete interval: {len(df)} files processed ({interval_completeness:.1f}% complete)")
+                print(f"   ⏰ This represents ~{data_duration_minutes:.1f} minutes of data")
+            elif len(df) >= self.n_files * 0.5:  # 50% or more
+                print(f"   ⚠️ Partial interval: {len(df)} files processed ({interval_completeness:.1f}% complete)")
+                print(f"   ⏰ This represents ~{data_duration_minutes:.1f} minutes of data")
+            elif len(df) >= self.min_files_threshold:  # Above minimum threshold
+                print(f"   ⚠️ Minimal interval: {len(df)} files processed ({interval_completeness:.1f}% complete)")
+                print(f"   ⏰ This represents ~{data_duration_minutes:.1f} minutes of data")
+                print(f"   ✅ Above minimum threshold ({self.min_files_threshold}) - processing continues")
+            else:  # Below minimum threshold (this shouldn't happen as it should be caught earlier)
+                print(f"   ⚠️ Very minimal interval: {len(df)} files processed ({interval_completeness:.1f}% complete)")
+                print(f"   ⏰ This represents ~{data_duration_minutes:.1f} minutes of data")
+                print(f"   ⚠️ Below minimum threshold ({self.min_files_threshold}) - this may indicate data stream issues")
+        
+        # Apply timestamp rounding to 15-minute intervals (ceiling rounding)
+        rounded_timestamps = df.index.map(self.round_to_15min)
+        df.index = rounded_timestamps
+        
+        # Log the final rounded timestamp
+        if not df.empty:
+            final_timestamp = df.index[0]  # All timestamps should be the same after rounding
+            print(f"   🎯 Final timestamp (ceiling-rounded to 15-min interval): {final_timestamp.strftime('%Y-%m-%d %H:%M:%S')}")
+            
+            # Verify all timestamps are the same after rounding
+            unique_timestamps = df.index.unique()
+            if len(unique_timestamps) == 1:
+                print(f"   ✅ All data points correctly rounded to same 15-minute interval")
+            else:
+                print(f"   ⚠️ Warning: Data spans multiple 15-minute intervals after rounding: {len(unique_timestamps)} unique timestamps")
+                for ts in unique_timestamps:
+                    print(f"      • {ts.strftime('%Y-%m-%d %H:%M:%S')}")
         
         # Convert to string format for display and saving
         df.index = df.index.strftime("%Y-%m-%d %H:%M:%S")
@@ -2250,10 +2718,14 @@ class FFT:
             
             print(f"Raw amplitudes saved to: {output_a}")
         
-        # Update process tracking after successful FFT computation
-        if not df.empty and hasattr(self, 'filter_filenames') and self.filter_filenames:
-            last_processed_file = os.path.basename(self.filter_filenames[-1])
-            self.update_process_tracking(last_processed_file)
+        # Update process tracking after successful FFT computation with the last processed segment
+        if not df.empty and files_to_process:
+            # Use the last segment file processed (most recent interval)
+            last_processed_segment = files_to_process[-1]  # Last segment in the processed list
+            self.update_process_tracking(last_processed_segment)
+        
+        # Note: Individual segment tracking is not needed with the simplified approach
+        # Process tracking (updated above) is sufficient for continuing from the right interval
         
         # Publish to MQTT if control and mode_code are provided
         if control is not None and mode_code is not None:
@@ -3260,21 +3732,47 @@ if __name__ == "__main__":
             
         elif operation_mode == "process_only":
             # Process-only mode
-            if not fft.process_only_mode(control, modes_to_process):
-                print("⚠️ No files processed. Stopping.")
+            process_result = fft.process_only_mode(control, modes_to_process)
+            if process_result is False:
+                print("❌ Data stream appears to have stopped. Exiting process.")
                 break
-            print("✅ Process-only batch completed")
+            elif process_result == "no_data":
+                print("ℹ️ No new data to process")
+                if n_batches > 0:  # In batch mode, stop when no more data
+                    print(f"🛑 Batch mode: No more intervals to process. Stopping after {batch_count + 1} batches.")
+                    break
+                else:  # In infinite mode, continue (wait for new data)
+                    print("🔄 Infinite mode: Waiting for new data...")
+                    time.sleep(30)  # Wait before next check
+            elif process_result is True:
+                print("✅ Process-only batch completed")
             
         else:  # combined mode
             # Combined mode: fetch using download tracking, then process using process tracking
             print("🔄 Combined mode: Fetching with download tracking...")
             if not fft.fetch_for_combined_mode(credentials):
-                print("⚠️ No continuous files found. Stopping processing.")
-                break
+                print("ℹ️ No new continuous files available for download in this batch.")
+                if n_batches > 0:  # In limited batch mode, move to next batch
+                    continue
+                else:  # In infinite mode, wait briefly then continue
+                    time.sleep(30)  # Wait 30 seconds before next check
+                    continue
             
             # Check if any new files were found
             if not fft.filter_filenames:
-                print("⚠️ No continuous files found. Stopping processing.")
+                print("ℹ️ No new files found for this batch. Waiting for next batch...")
+                if n_batches > 0:  # In limited batch mode, move to next batch
+                    continue
+                else:  # In infinite mode, wait briefly then continue
+                    time.sleep(30)  # Wait 30 seconds before next check
+                    continue
+            
+            # Check if we have meaningful data (above minimum threshold)
+            if len(fft.filter_filenames) < fft.min_files_threshold:
+                print(f"❌ Insufficient data for meaningful processing")
+                print(f"   • Available files: {len(fft.filter_filenames)}")
+                print(f"   • Minimum threshold: {fft.min_files_threshold}")
+                print(f"   • Data stream appears to have stopped - exiting combined mode")
                 break
                 
             # Merge files for this batch (will update process tracking)
