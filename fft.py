@@ -50,6 +50,30 @@ class FFT:
         # Tracks segment filenames created during the most recent call to process_new_segments
         self.segments_created_in_last_run = []
     
+    def _atomic_write_json(self, target_path, data):
+        """Safely write JSON to disk without truncating the original on failure.
+        Writes to a temp file, fsyncs, then atomically replaces the target file.
+        """
+        try:
+            dir_name = os.path.dirname(os.path.abspath(target_path)) or "."
+            tmp_path = target_path + ".tmp"
+            # Write to temp
+            with open(tmp_path, 'w') as f:
+                json.dump(data, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            # Replace atomically
+            os.replace(tmp_path, target_path)
+            return True
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            print(f"❌ Atomic JSON write failed for {target_path}: {e}")
+            return False
+
     def _round_timestamp_to_15min(self, timestamp):
         """
         Round a timestamp to the nearest 15-minute interval.
@@ -140,10 +164,9 @@ class FFT:
             control_data['tracking']['latest_raw_csv_processed'] = latest_file
             control_data['tracking']['last_updated'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             control_data['tracking']['description'] = 'Latest raw CSV file processed by FFT system'
-            
-            # Save updated control.json
-            with open("control.json", 'w') as f:
-                json.dump(control_data, f, indent=4)
+            # Save updated control.json safely
+            if not self._atomic_write_json("control.json", control_data):
+                print("⚠️ Skipped updating control.json due to write failure; old content preserved.")
             print(f"📝 Saved raw CSV tracking to control.json: {latest_file}")
         except Exception as e:
             print(f"❌ Error saving tracking to control.json: {e}")
@@ -162,9 +185,9 @@ class FFT:
                     control_data['tracking'].pop('last_updated', None)
                     control_data['tracking'].pop('description', None)
                 
-                # Save updated control.json
-                with open("control.json", 'w') as f:
-                    json.dump(control_data, f, indent=4)
+                # Save updated control.json safely
+                if not self._atomic_write_json("control.json", control_data):
+                    print("⚠️ Skipped updating control.json due to write failure; old content preserved.")
             
             self.latest_raw_csv_processed = None
             print("🔄 Raw CSV tracking has been reset. Next run will process all available files.")
@@ -232,9 +255,9 @@ class FFT:
                 control_data['tracking']['last_updated'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 control_data['tracking']['description'] = description
                 
-                # Save updated control.json
-                with open("control.json", 'w') as f:
-                    json.dump(control_data, f, indent=4)
+                # Save updated control.json safely
+                if not self._atomic_write_json("control.json", control_data):
+                    print("⚠️ Skipped updating control.json due to write failure; old content preserved.")
                 print(f"📝 Saved raw CSV tracking to control.json with custom description: {filename}")
             except Exception as e:
                 print(f"❌ Error saving tracking to control.json: {e}")
@@ -271,24 +294,17 @@ class FFT:
             start_timestamp = self._extract_timestamp_from_filename(start_file)
             if start_timestamp:
                 print(f"   🎯 15-minute boundary start: {os.path.basename(start_file)} ({start_timestamp.strftime('%Y-%m-%d %H:%M:%S')})")
-                if start_timestamp.minute in [0, 15, 30, 45] and start_timestamp.second == 0:
-                    print(f"   ✅ Perfect 15-minute boundary alignment")
-                else:
-                    print(f"   ⚠️ Using closest available boundary")
+                print(f"   ✅ Using 15-minute boundary alignment")
         
         # Estimate intervals with validation
-        print(f"   Files per interval: {self.n_files} (target)")
-        print(f"   Processing all 15-minute intervals regardless of file count")
+        print(f"   Processing 15-minute intervals regardless of file count (4 points/hour)")
         
         estimated_segments = self._group_files_by_segments(new_files)
         print(f"   Valid intervals: {len(estimated_segments)}")
         
         # Show interval details
         for i, segment in enumerate(estimated_segments):
-            status = "✅" if segment.get('has_predicted_end', False) else "⚠️"
-            print(f"     Interval {i+1}: {status} {len(segment['files'])} files ({segment['start_time'].strftime('%H:%M:%S')} to {segment['end_time'].strftime('%H:%M:%S')})")
-            if not segment.get('has_predicted_end', False):
-                print(f"       Predicted: {segment.get('predicted_end_file', 'Unknown')}, Actual: {segment.get('actual_end_file', 'Unknown')}")
+            print(f"     Interval {i+1}: {len(segment['files'])} files ({segment['start_time'].strftime('%H:%M:%S')} to {segment['end_time'].strftime('%H:%M:%S')})")
         
         print()
     
@@ -311,9 +327,26 @@ class FFT:
         if not all_files:
             return []
         
-        # If no tracking exists, start from the beginning
+        # Prefer fast cutoff by latest processed segment from tracking.txt
+        if self.latest_segment_processed:
+            try:
+                cutoff_dt = datetime.strptime(self.latest_segment_processed.replace('.csv', ''), "%Y-%m-%d_%H-%M-%S")
+                print(f"Using segment tracking cutoff (tracking.txt): {self.latest_segment_processed} -> {cutoff_dt}")
+                filtered = []
+                for f in all_files:
+                    ts = self._extract_timestamp_from_filename(f)
+                    if ts and ts > cutoff_dt:
+                        filtered.append(f)
+                print(f"Found {len(filtered)} new CSV files after segment cutoff")
+                if filtered:
+                    return filtered
+                # If none found after cutoff, fall through to raw tracking as safety
+            except Exception as e:
+                print(f"⚠️ Failed to parse latest segment in tracking.txt: {e}. Falling back to raw tracking.")
+        
+        # If no raw tracking exists, start from the beginning
         if self.latest_raw_csv_processed is None:
-            print("No previous tracking found. Starting from the first available file.")
+            print("No previous raw tracking found. Starting from the first available file.")
             return all_files
         
         # Find the index of the last processed file
@@ -430,7 +463,7 @@ class FFT:
         return interval_files
     
     def _group_files_by_segments(self, files):
-        """Group files into 15-minute intervals, ensuring boundary alignment and processing all intervals."""
+        """Group files into 15-minute intervals (4 points/hour) with a single linear pass."""
         if not files:
             return []
         
@@ -443,72 +476,47 @@ class FFT:
             print("   ❌ No valid starting file found")
             return []
         
-        # Find the index of the starting file
+        # Start from the first boundary-aligned file
         start_index = files.index(start_file)
         aligned_files = files[start_index:]
-        
         print(f"   📍 Starting from file {os.path.basename(start_file)} (index {start_index})")
         print(f"   📄 Processing {len(aligned_files)} aligned files")
         
         segments = []
-        current_file_index = 0
-        
-        while current_file_index < len(aligned_files):
-            current_start_file = aligned_files[current_file_index]
-            current_start_timestamp = self._extract_timestamp_from_filename(current_start_file)
-            
-            if not current_start_timestamp:
-                current_file_index += 1
+        i = 0
+        while i < len(aligned_files):
+            # Require segment to start exactly at 00/15/30/45
+            start_ts = self._extract_timestamp_from_filename(aligned_files[i])
+            if not start_ts:
+                i += 1
+                continue
+            if not (start_ts.minute in [0, 15, 30, 45] and start_ts.second == 0):
+                i += 1
                 continue
             
-            # Find all files in this 15-minute interval
-            interval_files = self._find_interval_files(current_start_file, aligned_files)
-            
-            if not interval_files:
-                current_file_index += 1
-                continue
-            
-            # Predict the ideal end file for this interval
-            predicted_end_file = self._predict_interval_end_file(current_start_file, self.n_files)
-            actual_end_file = interval_files[-1]
-            
-            # Check if we have the predicted end file
-            has_predicted_end = any(os.path.basename(f) == predicted_end_file for f in interval_files)
-            
-            # Create segment for this interval
-            segment = {
-                'files': interval_files,
-                'start_time': current_start_timestamp,
-                'end_time': self._extract_timestamp_from_filename(actual_end_file),
-                'predicted_end_file': predicted_end_file,
-                'actual_end_file': os.path.basename(actual_end_file),
-                'has_predicted_end': has_predicted_end
-            }
-            
-            segments.append(segment)
-            
-            # Log segment details
-            if has_predicted_end:
-                print(f"   ✅ Created interval segment: {len(interval_files)} files (predicted end found)")
-            else:
-                print(f"   ⚠️ Created interval segment: {len(interval_files)} files (using available end: {os.path.basename(actual_end_file)})")
-            print(f"      Time range: {current_start_timestamp.strftime('%H:%M:%S')} to {self._extract_timestamp_from_filename(actual_end_file).strftime('%H:%M:%S')}")
-            print(f"      Predicted end: {predicted_end_file}, Actual end: {os.path.basename(actual_end_file)}")
-            
-            # Move to the next 15-minute interval
-            # Find the next file that starts at a 15-minute boundary
-            next_interval_start = None
-            for i in range(current_file_index + 1, len(aligned_files)):
-                file_timestamp = self._extract_timestamp_from_filename(aligned_files[i])
-                if file_timestamp and file_timestamp.minute in [0, 15, 30, 45] and file_timestamp.second == 0:
-                    next_interval_start = i
+            # Collect files up to < start_ts + 15 minutes
+            j = i
+            end_boundary = start_ts + timedelta(minutes=15)
+            interval_files = []
+            while j < len(aligned_files):
+                ts_j = self._extract_timestamp_from_filename(aligned_files[j])
+                if ts_j is None or ts_j >= end_boundary:
                     break
+                interval_files.append(aligned_files[j])
+                j += 1
             
-            if next_interval_start is not None:
-                current_file_index = next_interval_start
-            else:
-                # No more 15-minute boundaries, we're done
-                break
+            if interval_files:
+                end_ts = self._extract_timestamp_from_filename(interval_files[-1])
+                segments.append({
+                    'files': interval_files,
+                    'start_time': start_ts,
+                    'end_time': end_ts,
+                })
+                print(f"   ✅ Created interval segment: {len(interval_files)} files")
+                print(f"      Time range: {start_ts.strftime('%H:%M:%S')} to {end_ts.strftime('%H:%M:%S')}")
+            
+            # Move to next interval (start at j, which is the first file at/after boundary)
+            i = j
         
         print(f"📊 Interval grouping complete: {len(segments)} 15-minute intervals created")
         return segments
@@ -1189,10 +1197,10 @@ class FFT:
                 control["mqtt"] = {}
             control["mqtt"][latest_published_key] = latest_published_timestamp if latest_published_timestamp != None else latest_published
             
-            # Save updated control.json
+            # Save updated control.json safely
             try:
-                with open("control.json", "w") as f:
-                    json.dump(control, f, indent=4)
+                if not self._atomic_write_json("control.json", control):
+                    print("⚠️ Skipped updating control.json due to write failure; old content preserved.")
                 print(f"📝 Successfully updated control.json - {latest_published_key}: {latest_published_timestamp if latest_published_timestamp != None else latest_published}")
                 
                 # Verify the update by reading the file back
