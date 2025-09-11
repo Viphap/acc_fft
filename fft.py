@@ -1279,8 +1279,6 @@ if __name__ == "__main__":
         print("=== Processing New Segments ===")
         processed_segments = fft.process_new_segments()
         has_new_segments = len(processed_segments) > 0
-        if not has_new_segments:
-            print("No new segments to process. Will skip FFT computation and proceed to publishing.")
     
     # Prepare modes to process from control.json
     modes_to_process_raw = control.get("mode_to_process", [])
@@ -1291,7 +1289,7 @@ if __name__ == "__main__":
         except Exception:
             modes_to_process.append(str(m))
     
-    # Compute FFT for each mode
+    # Compute FFT for each mode (always run; compute_fft decides files_to_process)
     for mode_code in modes_to_process:
         mode_cfg = control.get("mode", {}).get(mode_code)
         if not mode_cfg:
@@ -1304,19 +1302,15 @@ if __name__ == "__main__":
         output_a = f"output_a_{mode_code}.csv"
         output_f = f"output_f_{mode_code}.csv"
 
-        df_raw = None
-        if has_new_segments or reprocess_all:
-            print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
-            df_raw = fft.compute_fft(
-                freq_min=freq_min,
-                freq_max=freq_max,
-                output_a=output_a,
-                output_f=output_f,
-                save_plots=control.get("save_plots", False),
-                reprocess_all=reprocess_all,
-            )
-        else:
-            print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")
+        print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+        df_raw = fft.compute_fft(
+            freq_min=freq_min,
+            freq_max=freq_max,
+            output_a=output_a,
+            output_f=output_f,
+            save_plots=control.get("save_plots", False),
+            reprocess_all=reprocess_all,
+        )
         
         # Apply timestamp trend fitting to the generated output files
         if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
