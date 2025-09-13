@@ -2284,7 +2284,11 @@ class FFT:
             return None
 
         # Determine which files to process
-        if specific_segment:
+        if reprocess_all:
+            # Process all files (reprocess everything) - takes precedence over specific_segment
+            files_to_process = all_csv_files
+            print("Processing all segment files (reprocess_all=True)")
+        elif specific_segment:
             # Process only the specified segment file
             if specific_segment in all_csv_files:
                 files_to_process = [specific_segment]
@@ -2292,10 +2296,6 @@ class FFT:
             else:
                 print(f"❌ Specified segment {specific_segment} not found in segment directory")
                 return None
-        elif reprocess_all:
-            # Process all files (reprocess everything)
-            files_to_process = all_csv_files
-            print("Processing all segment files (reprocess_all=True)")
         else:
             # Process only new segment files that haven't been processed yet
             processed_files = self.get_already_processed_segments(output_f, output_a)
