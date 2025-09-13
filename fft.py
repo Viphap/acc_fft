@@ -1117,6 +1117,9 @@ class FFT:
             print(f"🔄 Processing segment with {len(segment_files)} files")
             print(f"   📁 Files: {os.path.basename(segment_files[0])} to {os.path.basename(segment_files[-1])}")
 
+            # Initialize created_segment variable
+            created_segment = None
+
             # Read and concatenate the files in the current segment with robust column handling
             segment_data_list = []
             all_columns = set()  # Track all unique columns across files
@@ -2446,6 +2449,9 @@ class FFT:
             if os.path.exists(segment_dir):
                 existing_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
 
+            # Initialize created_segment to avoid undefined variable errors
+            created_segment = None
+
             if existing_segments and not reprocess_all:
                 print(f"⚡ 🚀 PERFORMANCE OPTIMIZATION ACTIVATED")
                 print(f"   📊 Found {len(existing_segments)} existing segment files in cache")
@@ -2454,31 +2460,70 @@ class FFT:
                 print(f"   🔄 Reprocessing last segment to ensure output is up-to-date...")
                 self.verify_and_update_last_segment(modes_to_process, control)
                 print(f"   ✅ Last segment reprocessed and added to output CSVs")
-                print(f"   ⏭️ Skipping expensive raw data merging process")
-                print(f"   💰 Estimated time saved: ~80-90% of processing time")
-                print(f"   🔄 Using existing segments for immediate FFT processing")
 
-                # Use the most recent segment file for processing
-                existing_segments.sort()  # Sort by filename (timestamp)
-                latest_segment = existing_segments[-1]
-                print(f"   📁 Using latest existing segment: {latest_segment}")
+                # 🔍 CHECK FOR NEW RAW DATA AFTER VERIFICATION
+                print(f"   🔍 Checking for new raw data after verification...")
 
-                # Extract timestamps from the segment filename
-                try:
-                    # Segment filename format: YYYY-MM-DD_HH-MM-SS.csv
-                    timestamp_str = latest_segment.replace('.csv', '').replace('_', ' ').replace('-', ':')
-                    segment_timestamp = pd.to_datetime(timestamp_str)
+                # Get all available raw files
+                raw_dir = os.path.join(self.in_dir, "raw")
+                if os.path.exists(raw_dir):
+                    all_raw_files = []
+                    for root, dirs, files in os.walk(raw_dir):
+                        for file in files:
+                            if file.endswith('.csv'):
+                                all_raw_files.append(os.path.join(root, file))
 
-                    start_time = segment_timestamp.strftime("%Y-%m-%d_%H-%M-%S")
-                    end_time = start_time  # For single segment, start and end are the same
+                    # Check process tracking to see what we've already processed
+                    tracking_path = os.path.join(self.in_dir, "process_tracking.txt")
+                    last_processed_file = None
 
-                    print(f"   ✅ Using existing segment timestamps: {start_time}")
-                    created_segment = latest_segment
+                    if os.path.exists(tracking_path):
+                        with open(tracking_path, "r") as f:
+                            last_processed_file = f.readline().strip()
 
-                except Exception as e:
-                    print(f"   ⚠️ Could not extract timestamp from {latest_segment}: {e}")
-                    print(f"   🔄 Falling back to raw data merging")
-                    existing_segments = []  # Force raw data merging
+                    # Find files newer than the last processed segment
+                    if last_processed_file and all_raw_files:
+                        last_processed_time = self.extract_timestamp_for_sorting(last_processed_file)
+                        newer_files = []
+
+                        for raw_file in all_raw_files:
+                            file_time = self.extract_timestamp_for_sorting(os.path.basename(raw_file))
+                            if file_time > last_processed_time:
+                                newer_files.append(raw_file)
+
+                        if newer_files:
+                            print(f"   📊 Found {len(newer_files)} new raw files after last processed segment")
+                            print(f"   🔄 Processing new raw data...")
+
+                            # Set filter_filenames to new files and process them
+                            self.filter_filenames = newer_files[:self.n_files]  # Limit to n_files
+                            print(f"   📦 Selected {len(self.filter_filenames)} files for processing")
+
+                            # Force processing of new files by clearing existing segments
+                            existing_segments = []
+                        else:
+                            print(f"   ✅ No new raw files found after verification")
+                            print(f"   ⏭️ Skipping expensive raw data merging process")
+                            print(f"   💰 Estimated time saved: ~80-90% of processing time")
+                            return True  # Exit early since no new data
+                    else:
+                        print(f"   ℹ️ No tracking information or raw files available")
+                        print(f"   ⏭️ Skipping expensive raw data merging process")
+                        return True  # Exit early
+                else:
+                    print(f"   ⚠️ Raw directory not found: {raw_dir}")
+                    print(f"   ⏭️ Skipping expensive raw data merging process")
+                    return True  # Exit early
+
+                # Continue to normal processing if we have new files
+                print(f"   🔄 Continuing with normal processing for new raw data...")
+
+            # If we still have existing segments (no new files found), use the latest one
+            if existing_segments and not reprocess_all and not self.filter_filenames:
+                print(f"   📁 Using existing latest segment for processing")
+                existing_segments.sort()
+                created_segment = existing_segments[-1]
+                print(f"   📊 Selected segment: {created_segment}")
 
             if not existing_segments or reprocess_all:
                 # No existing segments or reprocess_all is True - do the normal raw data merging
@@ -2504,6 +2549,11 @@ class FFT:
                 print(f"📁 Processing newest segment file: {created_segment}")
 
             print(f"⚡ SEGMENT OPTIMIZATION COMPLETE")
+
+            # Ensure we have a valid segment to process
+            if created_segment is None:
+                print(f"❌ No segment available for processing")
+                return False
 
             # Process each mode using the newly created segment (or reprocess_all if enabled)
             for mode_code in modes_to_process:
@@ -4086,29 +4136,61 @@ if __name__ == "__main__":
                 print(f"   🔄 Reprocessing last segment to ensure output is up-to-date...")
                 fft.verify_and_update_last_segment(modes_to_process, control)
                 print(f"   ✅ Last segment reprocessed and added to output CSVs")
-                print(f"   ⏭️ Skipping raw data merging for faster processing")
-                print(f"   💰 Significant time savings in combined mode")
 
-                # Use the most recent segment file
-                existing_segments.sort()
-                latest_segment = existing_segments[-1]
-                print(f"   📁 Using latest existing segment: {latest_segment}")
+                # 🔍 CHECK FOR NEW RAW DATA AFTER VERIFICATION
+                print(f"   🔍 Checking for new raw data after verification...")
 
-                # Extract timestamps from filename
-                try:
-                    timestamp_str = latest_segment.replace('.csv', '').replace('_', ' ').replace('-', ':')
-                    segment_timestamp = pd.to_datetime(timestamp_str)
-                    start_time = segment_timestamp.strftime("%Y-%m-%d_%H-%M-%S")
-                    end_time = start_time
-                    print(f"   ✅ Using existing segment timestamps: {start_time}")
+                # Get all available raw files
+                raw_dir = os.path.join(fft.in_dir, "raw")
+                if os.path.exists(raw_dir):
+                    all_raw_files = []
+                    for root, dirs, files in os.walk(raw_dir):
+                        for file in files:
+                            if file.endswith('.csv'):
+                                all_raw_files.append(os.path.join(root, file))
 
-                    # Skip merge_files call and go directly to processing
-                    merge_result = (start_time, end_time)
+                    # Check download tracking to see what we've downloaded
+                    download_tracking_path = os.path.join(fft.in_dir, "download_tracking.txt")
+                    last_downloaded_file = None
 
-                except Exception as e:
-                    print(f"   ⚠️ Could not extract timestamp from {latest_segment}: {e}")
-                    print(f"   🔄 Falling back to normal processing")
-                    existing_segments = []  # Force normal processing
+                    if os.path.exists(download_tracking_path):
+                        with open(download_tracking_path, "r") as f:
+                            last_downloaded_file = f.readline().strip()
+
+                    # Find files newer than the last downloaded file
+                    if last_downloaded_file and all_raw_files:
+                        last_downloaded_time = fft.extract_timestamp_for_sorting(last_downloaded_file)
+                        newer_files = []
+
+                        for raw_file in all_raw_files:
+                            file_time = fft.extract_timestamp_for_sorting(os.path.basename(raw_file))
+                            if file_time > last_downloaded_time:
+                                newer_files.append(raw_file)
+
+                        if newer_files:
+                            print(f"   📊 Found {len(newer_files)} new raw files after last downloaded file")
+                            print(f"   🔄 Processing new raw data...")
+
+                            # Set filter_filenames to new files and process them
+                            fft.filter_filenames = newer_files[:fft.n_files]  # Limit to n_files
+                            print(f"   📦 Selected {len(fft.filter_filenames)} files for processing")
+                        else:
+                            print(f"   ✅ No new raw files found after verification")
+                            print(f"   ⏭️ Skipping raw data merging for faster processing")
+                            print(f"   💰 Significant time savings in combined mode")
+                            continue  # Continue to next batch
+                    else:
+                        print(f"   ℹ️ No tracking information or raw files available")
+                        print(f"   ⏭️ Skipping raw data merging for faster processing")
+                        continue  # Continue to next batch
+                else:
+                    print(f"   ⚠️ Raw directory not found: {raw_dir}")
+                    print(f"   ⏭️ Skipping raw data merging for faster processing")
+                    continue  # Continue to next batch
+
+                # Continue to normal processing if we have new files
+                print(f"   🔄 Continuing with normal processing for new raw data...")
+                existing_segments = []  # Force normal processing with new files
 
             if not existing_segments or reprocess_all:
                 # Normal processing - merge the newly downloaded files
