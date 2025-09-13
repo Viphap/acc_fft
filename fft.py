@@ -948,25 +948,94 @@ class FFT:
             if segment_data_list:  # Only process if there's data to concatenate
                 print(f"   🔗 Merging files with robust column alignment...")
                 print(f"   📊 Total unique columns across all files: {len(all_columns)}")
-                
+
+                # Show column distribution analysis
+                column_counts = {}
+                for data in segment_data_list:
+                    col_count = len(data.columns)
+                    column_counts[col_count] = column_counts.get(col_count, 0) + 1
+
+                print(f"   📊 Column distribution:")
+                for col_count, file_count in sorted(column_counts.items()):
+                    print(f"      • {file_count} files with {col_count} columns")
+
                 # Align all DataFrames to have the same columns before concatenation
                 aligned_data_list = []
                 for i, data in enumerate(segment_data_list):
+                    original_cols = set(data.columns)
+
                     # Add missing columns with NaN values
-                    missing_columns = all_columns - set(data.columns)
+                    missing_columns = all_columns - original_cols
                     if missing_columns:
-                        print(f"   ➕ File {i+1}: Adding {len(missing_columns)} missing columns")
+                        print(f"   ➕ File {i+1} ({os.path.basename(segment_files[i])}): Adding {len(missing_columns)} missing columns")
                         for col in missing_columns:
                             data[col] = np.nan
-                    
-                    # Reorder columns to match consistent order
-                    data = data.reindex(columns=sorted(all_columns))
+
+                    # Check for extra columns (shouldn't happen but handle gracefully)
+                    extra_columns = original_cols - all_columns
+                    if extra_columns:
+                        print(f"   ⚠️ File {i+1} ({os.path.basename(segment_files[i])}): Has {len(extra_columns)} extra columns that will be included")
+
+                    # Reorder columns to match consistent order (sort by column name for consistency)
+                    data = data.reindex(columns=sorted(data.columns))
                     aligned_data_list.append(data)
-                
+
                 # Now concatenate with aligned columns
-                concatenated_segment = pd.concat(aligned_data_list, ignore_index=False, sort=False)
-                print(f"   ✅ Successfully merged {len(segment_data_list)} files into {len(concatenated_segment)} records")
-                print(f"   📋 Final dataset has {len(concatenated_segment.columns)} columns")
+                try:
+                    concatenated_segment = pd.concat(aligned_data_list, ignore_index=False, sort=False)
+                    print(f"   ✅ Successfully merged {len(segment_data_list)} files into {len(concatenated_segment)} records")
+                    print(f"   📋 Final dataset has {len(concatenated_segment.columns)} columns")
+
+                    # Verify the merge was successful
+                    if len(concatenated_segment) == 0:
+                        print(f"   ❌ Warning: Concatenated dataset is empty!")
+                        return None, None
+
+                    # Ensure the index is properly set and sorted
+                    if not isinstance(concatenated_segment.index, pd.DatetimeIndex):
+                        try:
+                            # Try to convert index to datetime if it's not already
+                            concatenated_segment.index = pd.to_datetime(concatenated_segment.index)
+                            print(f"   ✅ Converted index to DatetimeIndex")
+                        except Exception as e:
+                            print(f"   ⚠️ Could not convert index to DatetimeIndex: {e}")
+                            print(f"   ℹ️ Index type: {type(concatenated_segment.index)}, first few values: {concatenated_segment.index[:3].tolist()}")
+
+                    # Sort by index to ensure chronological order
+                    concatenated_segment = concatenated_segment.sort_index()
+                    print(f"   ✅ Sorted data chronologically by timestamp")
+
+                    # Check for columns that are all NaN (completely missing from some files)
+                    all_nan_columns = []
+                    for col in concatenated_segment.columns:
+                        if concatenated_segment[col].isna().all():
+                            all_nan_columns.append(col)
+
+                    if all_nan_columns:
+                        print(f"   ⚠️ Found {len(all_nan_columns)} columns that are completely empty (NaN in all rows)")
+                        print(f"      These columns exist in some files but not others: {all_nan_columns[:5]}...")
+                        if len(all_nan_columns) > 5:
+                            print(f"      ... and {len(all_nan_columns) - 5} more")
+
+                    # Provide summary of data quality
+                    total_cells = len(concatenated_segment) * len(concatenated_segment.columns)
+                    nan_cells = concatenated_segment.isna().sum().sum()
+                    nan_percentage = (nan_cells / total_cells) * 100 if total_cells > 0 else 0
+
+                    print(f"   📊 Data quality summary:")
+                    print(f"      • Total data points: {total_cells:,}")
+                    print(f"      • Missing values: {nan_cells:,} ({nan_percentage:.1f}%)")
+                    print(f"      • Complete columns: {len(concatenated_segment.columns) - len(all_nan_columns)}")
+                    print(f"      • Time range: {concatenated_segment.index.min()} to {concatenated_segment.index.max()}")
+
+                except Exception as e:
+                    print(f"   ❌ Error during concatenation: {e}")
+                    print(f"   🔍 Debug info:")
+                    print(f"      • Number of DataFrames: {len(aligned_data_list)}")
+                    print(f"      • DataFrame shapes: {[df.shape for df in aligned_data_list]}")
+                    print(f"      • Column sets: {[set(df.columns) for df in aligned_data_list[:3]]}")  # Show first 3
+                    print(f"      • Sample index values: {[df.index[:2].tolist() for df in aligned_data_list[:2]]}")
+                    return None, None
                 if time_shift:
                     concatenated_segment.index = pd.to_datetime(concatenated_segment.index, format="%Y-%m-%d %H:%M:%S") + pd.Timedelta(hours=time_shift["hour"], minutes=time_shift["minute"], seconds=time_shift["second"])
 
@@ -2069,23 +2138,85 @@ class FFT:
         
         # Process the selected files
         try:
-            # Merge files 
+            # Check if reprocess_all is enabled
+            reprocess_all = control.get("reprocess_all", False)
+            segment_dir = os.path.join(self.in_dir, "segment")
+
+            if reprocess_all:
+                # When reprocessing all, check for existing segments first
+                all_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")] if os.path.exists(segment_dir) else []
+
+                if all_segments:
+                    print(f"🔄 REPROCESS_ALL mode: Processing all {len(all_segments)} existing segment files")
+
+                    # Remove old output files before reprocessing
+                    print(f"🗑️ Removing old output files before reprocessing...")
+                    for mode_code in modes_to_process:
+                        output_a = f"output_a_{mode_code}.csv"
+                        output_f = f"output_f_{mode_code}.csv"
+                        fitted_output_a = f"output_a_{mode_code}_fitted.csv"
+                        fitted_output_f = f"output_f_{mode_code}_fitted.csv"
+
+                        for old_file in [output_a, output_f, fitted_output_a, fitted_output_f]:
+                            if os.path.exists(old_file):
+                                try:
+                                    os.remove(old_file)
+                                    print(f"   🗑️ Removed old file: {old_file}")
+                                except Exception as e:
+                                    print(f"   ⚠️ Could not remove {old_file}: {e}")
+
+                    # Process all existing segment files
+                    for mode_code in modes_to_process:
+                        mode_cfg = control.get("mode", {}).get(mode_code)
+                        if not mode_cfg:
+                            print(f"⚠️ Skipping mode {mode_code}: no config found")
+                            continue
+
+                        freq_min = float(mode_cfg.get("min", 0.5))
+                        freq_max = float(mode_cfg.get("max", 1.0))
+                        output_a = f"output_a_{mode_code}.csv"
+                        output_f = f"output_f_{mode_code}.csv"
+
+                        print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+                        df_raw = self.compute_fft(
+                            freq_min=freq_min,
+                            freq_max=freq_max,
+                            output_a=output_a,
+                            output_f=output_f,
+                            save_plots=control.get("save_plots", False),
+                            reprocess_all=True,  # Force reprocessing all segments
+                            control=control,
+                            mode_code=mode_code,
+                            # Don't specify specific_segment to let reprocess_all work
+                        )
+
+                        # Apply timestamp trend fitting
+                        if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
+                            print(f"=== Applying timestamp trend fitting for mode {mode_code} ===")
+                            df_freq_fitted, df_amp_fitted = self.apply_timestamp_trend_fitting(output_a, output_f)
+
+                    return True
+                else:
+                    print(f"🔄 REPROCESS_ALL mode: No existing segments found, will create and process new segments")
+                    # Fall through to normal processing but with reprocess_all enabled
+
+            # Normal processing (single interval or when no existing segments in reprocess_all mode)
+            # Merge files
             start_time, end_time = self.merge_files(preserve_existing=True, time_shift=control["time_shift"])
             print(f"✅ Files merged successfully: {start_time} to {end_time}")
-            
+
             # Find the newest segment file (the one just created)
-            segment_dir = os.path.join(self.in_dir, "segment")
             all_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
             if not all_segments:
                 print("❌ No segment files found after merge")
                 return False
-                
+
             # Get the most recently created segment file
             all_segments.sort()  # Sort by filename (which includes timestamp)
             created_segment = all_segments[-1]  # Latest by timestamp
             print(f"📁 Processing newest segment file: {created_segment}")
-            
-            # Process each mode using only the newly created segment
+
+            # Process each mode using the newly created segment (or reprocess_all if enabled)
             for mode_code in modes_to_process:
                 mode_cfg = control.get("mode", {}).get(mode_code)
                 if not mode_cfg:
@@ -3778,7 +3909,25 @@ if __name__ == "__main__":
             # Merge files for this batch (will update process tracking)
             print("🔄 Combined mode: Processing with process tracking...")
             start_time, end_time = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"])
-            
+
+            # Check if reprocess_all is enabled and clean up old files if needed
+            reprocess_all = control.get("reprocess_all", False)
+            if reprocess_all:
+                print(f"🗑️ REPROCESS_ALL mode: Removing old output files before reprocessing...")
+                for mode_code in modes_to_process:
+                    output_a = f"output_a_{mode_code}.csv"
+                    output_f = f"output_f_{mode_code}.csv"
+                    fitted_output_a = f"output_a_{mode_code}_fitted.csv"
+                    fitted_output_f = f"output_f_{mode_code}_fitted.csv"
+
+                    for old_file in [output_a, output_f, fitted_output_a, fitted_output_f]:
+                        if os.path.exists(old_file):
+                            try:
+                                os.remove(old_file)
+                                print(f"   🗑️ Removed old file: {old_file}")
+                            except Exception as e:
+                                print(f"   ⚠️ Could not remove {old_file}: {e}")
+
             # Compute FFT per selected mode using SC-specific band limits
             for mode_code in modes_to_process:
                 mode_cfg = control.get("mode", {}).get(mode_code)
