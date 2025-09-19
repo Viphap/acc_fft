@@ -105,50 +105,32 @@ class FFT:
         
         return column_analysis
 
-    def get_column_processing_strategy(self, column_name):
+    def get_column_freq_range(self, column_name, mode_cfg):
         """
-        Determine the appropriate processing strategy for a given column.
-        
+        Determine the frequency range for a given column based on mode configuration.
+
         Args:
             column_name: Name of the column to analyze
-            
+            mode_cfg: Mode configuration dictionary with column patterns as keys
+
         Returns:
-            dict: Processing strategy information
+            tuple: (freq_min, freq_max) for the column, or None if no match found
         """
-        # Define flexible patterns for different column types
-        patterns = {
-            'mode_filtered': {
-                'patterns': ['SC', 'SK', 'HL_var_1', 'HL_var_2'],
-                'freq_range': 'mode_specific',  # Use freq_min, freq_max from mode
-                'description': 'Mode-specific frequency filtering'
-            },
-            'native_peak': {
-                'patterns': ['HL_var_3', 'HL_var_4', 'HL_var_5'],
-                'freq_range': [0.0, 5.0],
-                'description': 'Native peak detection'
-            },
-            'generic': {
-                'patterns': [],  # Catch-all
-                'freq_range': [0.0, 5.0],
-                'description': 'Generic processing for unknown columns'
-            }
-        }
-        
-        # Determine strategy based on column name patterns
-        for strategy_name, strategy_info in patterns.items():
-            if any(pattern in column_name for pattern in strategy_info['patterns']):
-                return {
-                    'strategy': strategy_name,
-                    'freq_range': strategy_info['freq_range'],
-                    'description': strategy_info['description']
-                }
-        
-        # Default to generic strategy for unknown columns
-        return {
-            'strategy': 'generic',
-            'freq_range': patterns['generic']['freq_range'],
-            'description': 'Generic processing for new/unknown column type'
-        }
+        if not mode_cfg:
+            return None
+
+        # Look for pattern matches in column name against mode_cfg keys
+        for pattern, freq_range in mode_cfg.items():
+            if pattern in column_name:
+                if isinstance(freq_range, list) and len(freq_range) == 2:
+                    return freq_range[0], freq_range[1]
+                else:
+                    print(f"   ⚠️ Invalid frequency range format for pattern '{pattern}': {freq_range}")
+                    continue
+
+        # No pattern match found
+        return None
+
 
     def check_continuous_intervals(self, files, expected_interval_seconds=10, file_dir=None):
         """
@@ -1041,18 +1023,14 @@ class FFT:
                 if not mode_cfg:
                     continue
 
-                freq_min = float(mode_cfg.get("min", 0.5))
-                freq_max = float(mode_cfg.get("max", 1.0))
-
                 output_a = f"output_a_{mode_code}.csv"
                 output_f = f"output_f_{mode_code}.csv"
 
-                print(f"   📊 Processing mode {mode_code} [{freq_min}, {freq_max}] Hz")
+                print(f"   📊 Processing mode {mode_code} with column-specific ranges")
 
                 # Process the specific segment and add to existing output
                 df_raw = self.compute_fft(
-                    freq_min=freq_min,
-                    freq_max=freq_max,
+                    mode_cfg=mode_cfg,
                     output_a=output_a,
                     output_f=output_f,
                     save_plots=False,
@@ -2413,15 +2391,12 @@ class FFT:
                             print(f"⚠️ Skipping mode {mode_code}: no config found")
                             continue
 
-                        freq_min = float(mode_cfg.get("min", 0.5))
-                        freq_max = float(mode_cfg.get("max", 1.0))
                         output_a = f"output_a_{mode_code}.csv"
                         output_f = f"output_f_{mode_code}.csv"
 
-                        print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+                        print(f"\n=== Processing mode {mode_code} with column-specific ranges ===")
                         df_raw = self.compute_fft(
-                            freq_min=freq_min,
-                            freq_max=freq_max,
+                            mode_cfg=mode_cfg,
                             output_a=output_a,
                             output_f=output_f,
                             save_plots=control.get("save_plots", False),
@@ -2562,15 +2537,12 @@ class FFT:
                     print(f"⚠️ Skipping mode {mode_code}: no config found")
                     continue
 
-                freq_min = float(mode_cfg.get("min", 0.5))
-                freq_max = float(mode_cfg.get("max", 1.0))
                 output_a = f"output_a_{mode_code}.csv"
                 output_f = f"output_f_{mode_code}.csv"
 
-                print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+                print(f"\n=== Processing mode {mode_code} with column-specific ranges ===")
                 df_raw = self.compute_fft(
-                    freq_min=freq_min,
-                    freq_max=freq_max,
+                    mode_cfg=mode_cfg,
                     output_a=output_a,
                     output_f=output_f,
                     save_plots=control.get("save_plots", False),
@@ -2713,8 +2685,7 @@ class FFT:
     def compute_fft(
         self,
         sampling_rate=100,
-        freq_min=0.5,
-        freq_max=1.0,
+        mode_cfg=None,
         output_a="output_a.csv",
         output_f="output_f.csv",
         save_plots=True,
@@ -2729,8 +2700,7 @@ class FFT:
 
         Args:
             sampling_rate (int): Sampling rate in Hz (default: 100)
-            freq_min (float): Minimum frequency to analyze (default: 0.5 Hz)
-            freq_max (float): Maximum frequency to analyze (default: 1.0 Hz)
+            mode_cfg (dict): Mode configuration with column-specific frequency ranges (optional)
             output_a (str): Output CSV file path for amplitudes (default: "output_a.csv")
             output_f (str): Output CSV file path for frequencies (default: "output_f.csv")
             save_plots (bool): Whether to save plots to plots folder (default: True)
@@ -2840,19 +2810,19 @@ class FFT:
                 freq_no_dc = freq[1:]  # Skip DC component (0 Hz)
                 amplitudes_no_dc = amplitudes[1:]  # Skip DC component
                 
-                # Get processing strategy for this column
-                strategy = self.get_column_processing_strategy(column)
-                
-                # Apply frequency filtering based on strategy
-                if strategy['freq_range'] == 'mode_specific':
-                    # Use mode-specific frequency range
-                    mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
-                    print(f"   🔍 {strategy['description']} for {column}: {freq_min}-{freq_max} Hz, found {np.sum(mask)} frequencies")
+                # Determine frequency range for this column
+                column_freq_range = self.get_column_freq_range(column, mode_cfg)
+
+                # Apply frequency filtering based on mode config only
+                if column_freq_range:
+                    # Use column-specific frequency range from mode config
+                    freq_min_col, freq_max_col = column_freq_range
+                    mask = (freq_no_dc >= freq_min_col) & (freq_no_dc <= freq_max_col)
+                    print(f"   🔍 Column-specific filtering for {column}: {freq_min_col}-{freq_max_col} Hz, found {np.sum(mask)} frequencies")
                 else:
-                    # Use strategy-specific frequency range
-                    freq_min_strategy, freq_max_strategy = strategy['freq_range']
-                    mask = (freq_no_dc >= freq_min_strategy) & (freq_no_dc <= freq_max_strategy)
-                    print(f"   🔍 {strategy['description']} for {column}: {freq_min_strategy}-{freq_max_strategy} Hz, found {np.sum(mask)} frequencies")
+                    # Skip columns that don't have a defined range in mode config
+                    print(f"   ⏭️ Skipping {column}: no frequency range defined in mode configuration")
+                    continue
                 filtered_freq = freq_no_dc[mask]
                 filtered_amplitudes = amplitudes_no_dc[mask]
 
@@ -2863,7 +2833,9 @@ class FFT:
                     max_amplitude = filtered_amplitudes[max_amplitude_idx]
                     print(f"   📍 Peak found for {column}: {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
                 else:
-                    print(f"   ⚠️ No valid frequencies found for {column} in range {freq_min}-{freq_max} Hz")
+                    # Determine the range that was actually used for the warning message
+                    range_min, range_max = column_freq_range
+                    print(f"   ⚠️ No valid frequencies found for {column} in range {range_min}-{range_max} Hz")
                     max_frequency = 0
                     max_amplitude = 0
 
@@ -2896,30 +2868,32 @@ class FFT:
                     # Plot complete frequency spectrum (visible gray background)
                     plt.plot(freq_no_dc, amplitudes_no_dc, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
                     
-                    # Highlight the frequency range for this mode
-                    if "SC" in column or "SK" in column or "HL_var_1" in column or "HL_var_2" in column:
+                    # Highlight the frequency range for this column (only if it has a defined range)
+                    if column_freq_range:
+                        plot_freq_min, plot_freq_max = column_freq_range
+
                         # Show filtered range prominently
-                        mask = (freq_no_dc >= freq_min) & (freq_no_dc <= freq_max)
-                        plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8, 
-                                label=f"Mode Range ({freq_min}-{freq_max} Hz)")
+                        mask = (freq_no_dc >= plot_freq_min) & (freq_no_dc <= plot_freq_max)
+                        plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8,
+                                label=f"Column Range ({plot_freq_min}-{plot_freq_max} Hz)")
                         plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=30, alpha=0.8)
-                        
+
                         # Add vertical lines to show the filter boundaries
-                        plt.axvline(x=freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {freq_min}-{freq_max} Hz')
-                        plt.axvline(x=freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
-                        
+                        plt.axvline(x=plot_freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {plot_freq_min}-{plot_freq_max} Hz')
+                        plt.axvline(x=plot_freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
+
                         # Mark the filtered peak (peak within the range)
-                        plt.axvline(x=max_frequency, color='green', linestyle='--', linewidth=2, 
+                        plt.axvline(x=max_frequency, color='green', linestyle='--', linewidth=2,
                                    label=f'Filtered Peak: {max_frequency:.3f} Hz')
-                        plt.annotate(f'Filtered Peak\n{max_frequency:.3f} Hz\nAmp: {max_amplitude:.3f}', 
+                        plt.annotate(f'Filtered Peak\n{max_frequency:.3f} Hz\nAmp: {max_amplitude:.3f}',
                                    xy=(max_frequency, max_amplitude),
-                                   xytext=(max_frequency + (freq_no_dc.max() - freq_no_dc.min()) * 0.05, 
+                                   xytext=(max_frequency + (freq_no_dc.max() - freq_no_dc.min()) * 0.05,
                                           max_amplitude * 1.2),
                                    arrowprops=dict(arrowstyle='->', color='green', alpha=0.8),
                                    fontsize=10, ha='center',
                                    bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgreen", alpha=0.8))
                     else:
-                        # For non-SC/SK/HL_var columns, show the entire spectrum more prominently
+                        # For columns without defined ranges, show the entire spectrum
                         mask = (freq_no_dc >= 0.0) & (freq_no_dc <= 5.0)
                         plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=2, alpha=0.8, label="Full Spectrum")
                         plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=20, alpha=0.6)
@@ -4220,24 +4194,20 @@ if __name__ == "__main__":
                             except Exception as e:
                                 print(f"   ⚠️ Could not remove {old_file}: {e}")
 
-            # Compute FFT per selected mode using SC-specific band limits
+            # Compute FFT per selected mode using column-specific band limits
             for mode_code in modes_to_process:
                 mode_cfg = control.get("mode", {}).get(mode_code)
                 if not mode_cfg:
                     print(f"Skipping mode {mode_code}: no config found in control.json")
                     continue
 
-                freq_min = float(mode_cfg.get("min", 0.5))
-                freq_max = float(mode_cfg.get("max", 1.0))
-
                 output_a = f"output_a_{mode_code}.csv"
                 output_f = f"output_f_{mode_code}.csv"
 
-                print(f"\n=== Processing mode {mode_code} with SC band [{freq_min}, {freq_max}] Hz ===")
+                print(f"\n=== Processing mode {mode_code} with column-specific ranges ===")
                 reprocess_all = control.get("reprocess_all", False)
                 df_raw = fft.compute_fft(
-                    freq_min=freq_min,
-                    freq_max=freq_max,
+                    mode_cfg=mode_cfg,
                     output_a=output_a,
                     output_f=output_f,
                     save_plots=control.get("save_plots", False),
