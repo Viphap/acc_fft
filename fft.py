@@ -41,7 +41,7 @@ class FFT:
         # preventing broken/discrete data from being included in the analysis.
 
 
-    def analyze_column_compatibility(self, file_list):
+    def analyze_column_compatibility(self, file_list, control=None):
         """
         Analyze column structures across multiple files to understand compatibility.
         
@@ -70,7 +70,11 @@ class FFT:
         for i, file_path in enumerate(file_list[:5]):  # Limit to first 5 files for efficiency
             try:
                 # Read just the header to get column names
-                sample_data = pd.read_csv(file_path, skiprows=1, nrows=0, engine="python")
+                skip_rows = control.get("skip_rows", []) if control else []
+                if skip_rows:
+                    sample_data = pd.read_csv(file_path, skiprows=skip_rows, nrows=0, engine="python")
+                else:
+                    sample_data = pd.read_csv(file_path, skiprows=1, nrows=0, engine="python")
                 cols = set(sample_data.columns)
                 
                 file_columns[os.path.basename(file_path)] = cols
@@ -1072,7 +1076,7 @@ class FFT:
 
         return result_df
 
-    def merge_files(self, preserve_existing=True, time_shift=None, reprocess_all=False):
+    def merge_files(self, preserve_existing=True, time_shift=None, reprocess_all=False, control=None):
         segment_dir = os.path.join(self.in_dir, "segment")
         os.makedirs(segment_dir, exist_ok=True)
 
@@ -1107,10 +1111,18 @@ class FFT:
 
             for file in segment_files:
                 try:
-                    # Check if this is a segment file (already processed) or raw file (needs processing)
-                    # This is a segment file - already cleaned format (headers in row 0, data in rows 1+)
-                    print(f"   📋 Reading segment file: {os.path.basename(file)}")
-                    data = pd.read_csv(file, sep=',', engine="python", skiprows=(0, 2))
+                    # Reading raw data file - apply skip_rows configuration
+                    print(f"   📋 Reading raw data file: {os.path.basename(file)}")
+
+                    # Get skip_rows configuration from control
+                    skip_rows = control.get("skip_rows", []) if control else []
+
+                    if skip_rows:
+                        print(f"   📋 Applying skip_rows: {skip_rows}")
+                        data = pd.read_csv(file, sep=',', engine="python", skiprows=skip_rows)
+                    else:
+                        # Default behavior: skip header row (row 0)
+                        data = pd.read_csv(file, sep=',', engine="python", skiprows=[0])
 
                     # Read the actual header from the file to preserve original structure
                     with open(file, 'r') as f:
@@ -1152,7 +1164,7 @@ class FFT:
                 print(f"   🔍 Analyzing column compatibility across {len(segment_data_list)} files...")
                 # Create a temporary list of successfully read files for analysis
                 successful_files = segment_files[:len(segment_data_list)]
-                column_analysis = self.analyze_column_compatibility(successful_files)
+                column_analysis = self.analyze_column_compatibility(successful_files, control)
                 if not column_analysis.get('is_uniform', True):
                     print(f"   ⚠️ Mixed column structures detected")
                     print(f"   📊 Common columns: {len(column_analysis.get('common_columns', set()))}")
@@ -2503,7 +2515,7 @@ class FFT:
             if not existing_segments or reprocess_all:
                 # No existing segments or reprocess_all is True - do the normal raw data merging
                 print(f"🔄 Processing raw data (existing segments: {len(existing_segments)}, reprocess_all: {reprocess_all})")
-                merge_result = self.merge_files(preserve_existing=True, time_shift=control["time_shift"], reprocess_all=reprocess_all)
+                merge_result = self.merge_files(preserve_existing=True, time_shift=control["time_shift"], reprocess_all=reprocess_all, control=control)
 
                 if merge_result is None or merge_result[0] is None:
                     print("❌ Merge failed - no data to process")
@@ -4169,7 +4181,7 @@ if __name__ == "__main__":
             if not existing_segments or reprocess_all:
                 # Normal processing - merge the newly downloaded files
                 print("🔄 Combined mode: Processing with process tracking...")
-                merge_result = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"], reprocess_all=reprocess_all)
+                merge_result = fft.merge_files(preserve_existing=True, time_shift=control["time_shift"], reprocess_all=reprocess_all, control=control)
 
             if merge_result is None or merge_result[0] is None:
                 print("❌ Merge failed - skipping this batch")
