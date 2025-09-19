@@ -135,6 +135,19 @@ class FFT:
         # No pattern match found
         return None
 
+    def get_timestamp_column_name(self, control=None):
+        """
+        Get the timestamp column name from control configuration.
+
+        Args:
+            control (dict): Control configuration dictionary
+
+        Returns:
+            str: Timestamp column name
+        """
+        if control and "timestamp_column" in control:
+            return control["timestamp_column"]
+        return "timestamp"  # Default fallback
 
     def check_continuous_intervals(self, files, expected_interval_seconds=10, file_dir=None):
         """
@@ -1221,13 +1234,18 @@ class FFT:
                     print(f"   ❌ Error during merging: {e}")
                     return None, None
 
+            timestamp_col_name = self.get_timestamp_column_name(control)
+            try:
+                concatenated_segment.set_index(keys=[timestamp_col_name], inplace=True)
+            except:
+                concatenated_segment.set_index(keys=[f'"{timestamp_col_name}"'], inplace=True)
             if time_shift:
                 concatenated_segment.index = pd.to_datetime(concatenated_segment.index, format="%Y-%m-%d %H:%M:%S") + pd.Timedelta(hours=time_shift["hour"], minutes=time_shift["minute"], seconds=time_shift["second"])
 
             # Check if this is a large dataset that should be split into time-based segments
             # Calculate the time span of the data
-            data_start = concatenated_segment.index.min()
-            data_end = concatenated_segment.index.max()
+            data_start = pd.to_datetime(concatenated_segment.index.min())
+            data_end = pd.to_datetime(concatenated_segment.index.max())
             data_duration_hours = (data_end - data_start).total_seconds() / 3600
 
             # If data spans more than 2 hours, split into 15-minute segments
@@ -1315,11 +1333,18 @@ class FFT:
                     print(f"   ❌ Cannot extract timestamps from empty dataset")
                     return None, None
 
-                # Get the timestamp column (first column or column named 'Timestamp')
-                if 'Timestamp' in concatenated_segment.columns:
+                # Get the timestamp column (configured name or fallback)
+                timestamp_col_name = self.get_timestamp_column_name(control)
+
+                if timestamp_col_name in concatenated_segment.columns:
+                    timestamp_col = concatenated_segment[timestamp_col_name]
+                    print(f"   📅 Using configured timestamp column: '{timestamp_col_name}'")
+                elif 'Timestamp' in concatenated_segment.columns:
                     timestamp_col = concatenated_segment['Timestamp']
+                    print(f"   📅 Using fallback timestamp column: 'Timestamp'")
                 elif len(concatenated_segment.columns) > 0:
                     timestamp_col = concatenated_segment.iloc[:, 0]  # First column
+                    print(f"   📅 Using first column as timestamp: '{concatenated_segment.columns[0]}'")
                 else:
                     print(f"   ❌ No timestamp column found")
                     return None, None
@@ -2777,14 +2802,21 @@ class FFT:
                 print(f"❌ Failed to read {filename}: {e}")
                 continue
 
-            # Set the first column as index (timestamp)
-            if data.shape[1] < 2:
-                print(f"⚠️ File {filename} has too few columns, skipping.")
+            # Get timestamp column name from configuration
+            timestamp_col = self.get_timestamp_column_name(control)
+
+            # Set the timestamp column as index
+            if timestamp_col in data.columns:
+                print(f"   📅 Using timestamp column: '{timestamp_col}'")
+                data.set_index(timestamp_col, inplace=True)
+            elif len(data.columns) > 0:
+                # Fallback: use first column if configured column not found
+                print(f"   ⚠️ Timestamp column '{timestamp_col}' not found, using first column: '{data.columns[0]}'")
+                data.set_index(data.columns[0], inplace=True)
+            else:
+                print(f"⚠️ File {filename} has no columns, skipping.")
                 fft_results[filename] = {}
                 continue
-
-            # Set the first column as index
-            data.set_index(data.columns[0], inplace=True)
 
             # Store results per file
             fft_results[filename] = {}
@@ -3507,12 +3539,13 @@ class FFT:
             # Determine the actual latest timestamp by reading the CSV files
             actual_latest_timestamp = None
             try:
+                timestamp_col = self.get_timestamp_column_name(control)
                 for file in [f"output_a_{mode_code}.csv", f"output_f_{mode_code}.csv"]:
                     if os.path.exists(file):
                         df_check = pd.read_csv(file)
-                        if not df_check.empty and 'Timestamp' in df_check.columns:
-                            df_check['Timestamp'] = pd.to_datetime(df_check['Timestamp'])
-                            file_latest = df_check['Timestamp'].max()
+                        if not df_check.empty and timestamp_col in df_check.columns:
+                            df_check[timestamp_col] = pd.to_datetime(df_check[timestamp_col])
+                            file_latest = df_check[timestamp_col].max()
                             file_latest_str = file_latest.strftime('%Y-%m-%d %H:%M:%S')
                             
                             if actual_latest_timestamp is None:
