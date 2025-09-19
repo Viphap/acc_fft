@@ -24,12 +24,10 @@
     },
     "mode": {
         "01": {
-            "min": 0.5,
-            "max": 1.0
+            "any_column": []
         },
         "11": {
-            "min": 9.196,
-            "max": 10.164
+            "any_column": []
         }
     },
     "mode_to_process": [1, 11],
@@ -41,5 +39,6 @@
     "n_files": 90,
     "n_batches": 1,
     "reprocess_all": true,
-    "save_plots": false
+    "save_plots": false,
+    "skip_rows": []
 }
