@@ -1236,9 +1236,17 @@ class FFT:
 
             timestamp_col_name = self.get_timestamp_column_name(control)
             try:
-                concatenated_segment.set_index(keys=[timestamp_col_name], inplace=True)
-            except:
-                concatenated_segment.set_index(keys=[f'"{timestamp_col_name}"'], inplace=True)
+                datetime.strptime(str(concatenated_segment.index.values[0]), "%Y-%m-%d %H:%M:%S")
+                already_have_datetime = True
+            except ValueError:
+                already_have_datetime = False
+            if already_have_datetime:
+                pass
+            else:
+                try:
+                    concatenated_segment.set_index(keys=timestamp_col_name, inplace=True)
+                except:
+                    concatenated_segment.set_index(keys=f'"{timestamp_col_name}"', inplace=True)
             if time_shift:
                 concatenated_segment.index = pd.to_datetime(concatenated_segment.index, format="%Y-%m-%d %H:%M:%S") + pd.Timedelta(hours=time_shift["hour"], minutes=time_shift["minute"], seconds=time_shift["second"])
 
