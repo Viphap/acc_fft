@@ -3333,9 +3333,10 @@ class FFT:
                 if not os.path.exists(file):
                     print(f"File {file} does not exist, skipping")
                     continue
-
                 try:
                     df = pd.read_csv(file)
+                    df.drop_duplicates(["Timestamp"], inplace=True)
+                    df.to_csv(file, quoting=3, index=False)
                     
                     if df.empty:
                         print(f"File {file} is empty, skipping")
@@ -3344,9 +3345,9 @@ class FFT:
                     # Filter data based on latest published timestamp
                     if latest_published:
                         try:
-                            df['Timestamp'] = pd.to_datetime(df['Timestamp'])
+                            df["Timestamp"] = pd.to_datetime(df["Timestamp"])
                             latest_dt = pd.to_datetime(latest_published)
-                            df_to_publish = df[df['Timestamp'] > latest_dt]
+                            df_to_publish = df[df["Timestamp"] > latest_dt]
                             print(f"   📅 Filtering data after {latest_published}: {len(df_to_publish)} new records from {file}")
                         except Exception as e:
                             print(f"   ⚠️ Error filtering by timestamp, publishing all data: {e}")
