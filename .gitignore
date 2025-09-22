@@ -10,3 +10,4 @@ output_f_*.csv
 download_tracking.txt
 process_tracking.txt
 raw/
+__pycache__

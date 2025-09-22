@@ -1341,21 +1341,15 @@ class FFT:
                     print(f"   ❌ Cannot extract timestamps from empty dataset")
                     return None, None
 
-                # Get the timestamp column (configured name or fallback)
-                timestamp_col_name = self.get_timestamp_column_name(control)
-
-                if timestamp_col_name in concatenated_segment.columns:
-                    timestamp_col = concatenated_segment[timestamp_col_name]
-                    print(f"   📅 Using configured timestamp column: '{timestamp_col_name}'")
-                elif 'Timestamp' in concatenated_segment.columns:
-                    timestamp_col = concatenated_segment['Timestamp']
-                    print(f"   📅 Using fallback timestamp column: 'Timestamp'")
-                elif len(concatenated_segment.columns) > 0:
-                    timestamp_col = concatenated_segment.iloc[:, 0]  # First column
-                    print(f"   📅 Using first column as timestamp: '{concatenated_segment.columns[0]}'")
-                else:
-                    print(f"   ❌ No timestamp column found")
-                    return None, None
+                # Since the timestamp is in the index when saved with index=True,
+                # use the index for timestamp extraction
+                print(f"   📋 Index name: {concatenated_segment.index.name}")
+                print(f"   📋 Index type: {type(concatenated_segment.index)}")
+                print(f"   📋 Available columns: {list(concatenated_segment.columns)}")
+                
+                # Use the index as the timestamp source
+                timestamp_col = concatenated_segment.index
+                print(f"   📅 Using DataFrame index as timestamp source")
 
                 # Convert to datetime if needed
                 if not pd.api.types.is_datetime64_any_dtype(timestamp_col):
@@ -2375,7 +2369,10 @@ class FFT:
         # Use interval-based file selection WITH process tracking
         # This will find the next unprocessed 15-minute interval boundary after the last processed point
         # and select files for the exact interval (00-14:59, 15-29:59, etc.)
+        print(f"🔍 About to call file_check_interval_based_with_tracking()")
+        print(f"   📋 Current self.files count: {len(self.files) if hasattr(self, 'files') and self.files else 0}")
         self.file_check_interval_based_with_tracking()
+        print(f"   📋 After interval check, filter_filenames count: {len(self.filter_filenames) if hasattr(self, 'filter_filenames') and self.filter_filenames else 0}")
         
         if not self.filter_filenames:
             print(f"ℹ️ No processable intervals found - all intervals may have been processed or insufficient data")
@@ -2472,71 +2469,85 @@ class FFT:
             # Initialize created_segment to avoid undefined variable errors
             created_segment = None
 
-            if existing_segments and not reprocess_all:
+            # Check if process_tracking.txt exists to determine processing strategy
+            tracking_path = os.path.join(self.in_dir, "process_tracking.txt")
+            
+            print(f"🔍 Processing strategy check:")
+            print(f"   📋 process_tracking.txt exists: {os.path.exists(tracking_path)}")
+            print(f"   📁 existing segments found: {len(existing_segments)}")
+            print(f"   🔄 reprocess_all: {reprocess_all}")
+            print(f"   📂 tracking_path: {tracking_path}")
+            
+            if not os.path.exists(tracking_path):
+                # No tracking file exists - process from beginning regardless of existing segments
+                print(f"📝 No process_tracking.txt found - processing from beginning")
+                print(f"   🔄 Will create new segments and process normally")
+                print(f"   ⏭️ Skipping performance optimization and reprocessing")
+                # Force normal processing by clearing existing segments
+                existing_segments = []
+            elif existing_segments and not reprocess_all:
+                print(f"🎯 ENTERING PERFORMANCE OPTIMIZATION PATH")
                 print(f"⚡ 🚀 PERFORMANCE OPTIMIZATION ACTIVATED")
                 print(f"   📊 Found {len(existing_segments)} existing segment files in cache")
 
                 # 🔄 VERIFICATION STEP: Reprocess last processed segment and add to output
+                # (Only happens if process_tracking.txt exists with valid content)
                 print(f"   🔄 Reprocessing last segment to ensure output is up-to-date...")
                 self.verify_and_update_last_segment(modes_to_process, control)
                 print(f"   ✅ Last segment reprocessed and added to output CSVs")
 
-                # 🔍 CHECK FOR NEW RAW DATA AFTER VERIFICATION
-                print(f"   🔍 Checking for new raw data after verification...")
-
-                # Get all available raw files
-                raw_dir = os.path.join(self.in_dir, "raw")
-                if os.path.exists(raw_dir):
-                    all_raw_files = []
-                    for root, dirs, files in os.walk(raw_dir):
-                        for file in files:
-                            if file.endswith('.csv'):
-                                all_raw_files.append(os.path.join(root, file))
-
-                    # Check process tracking to see what we've already processed
-                    tracking_path = os.path.join(self.in_dir, "process_tracking.txt")
-                    last_processed_file = None
-
-                    if os.path.exists(tracking_path):
-                        with open(tracking_path, "r") as f:
-                            last_processed_file = f.readline().strip()
-
-                    # Find files newer than the last processed segment
-                    if last_processed_file and all_raw_files:
-                        last_processed_time = self.extract_timestamp_for_sorting(last_processed_file)
-                        newer_files = []
-
+                # 🔍 SIMPLE CONTINUATION LOGIC: Find files after last processed
+                print(f"   🔍 Finding raw files to continue from where we left off...")
+                
+                # Read last processed segment from tracking
+                last_processed_file = None
+                with open(tracking_path, "r") as f:
+                    last_processed_file = f.readline().strip()
+                
+                if last_processed_file:
+                    print(f"   📅 Last processed segment: {last_processed_file}")
+                    last_processed_time = self.extract_timestamp_for_sorting(last_processed_file)
+                    print(f"   ⏰ Last processed time: {last_processed_time}")
+                    
+                    # Get all raw files after the last processed time
+                    raw_dir = os.path.join(self.in_dir, "raw")
+                    if os.path.exists(raw_dir):
+                        all_raw_files = []
+                        for root, dirs, files in os.walk(raw_dir):
+                            for file in files:
+                                if file.endswith('.csv'):
+                                    all_raw_files.append(os.path.join(root, file))
+                        
+                        # Filter files that come AFTER the last processed segment
+                        next_files = []
                         for raw_file in all_raw_files:
                             file_time = self.extract_timestamp_for_sorting(os.path.basename(raw_file))
                             if file_time > last_processed_time:
-                                newer_files.append(raw_file)
-
-                        if newer_files:
-                            print(f"   📊 Found {len(newer_files)} new raw files after last processed segment")
-                            print(f"   🔄 Processing new raw data...")
-
-                            # Set filter_filenames to new files and process them
-                            self.filter_filenames = newer_files[:self.n_files]  # Limit to n_files
-                            print(f"   📦 Selected {len(self.filter_filenames)} files for processing")
-
-                            # Force processing of new files by clearing existing segments
+                                next_files.append(raw_file)
+                        
+                        if next_files:
+                            # Sort and take the first batch for processing
+                            next_files.sort(key=lambda x: self.extract_timestamp_for_sorting(os.path.basename(x)))
+                            self.filter_filenames = next_files[:self.n_files]  # Take first n_files
+                            print(f"   📊 Found {len(next_files)} files after last processed")
+                            print(f"   📦 Selected first {len(self.filter_filenames)} files for processing")
+                            print(f"   📅 Processing from: {os.path.basename(self.filter_filenames[0])} to {os.path.basename(self.filter_filenames[-1])}")
+                            
+                            # Force normal processing to merge these files
                             existing_segments = []
                         else:
-                            print(f"   ✅ No new raw files found after verification")
-                            print(f"   ⏭️ Skipping expensive raw data merging process")
-                            print(f"   💰 Estimated time saved: ~80-90% of processing time")
-                            return True  # Exit early since no new data
+                            print(f"   ✅ No new files found after last processed segment")
+                            print(f"   ⏭️ All available data has been processed")
+                            return True
                     else:
-                        print(f"   ℹ️ No tracking information or raw files available")
-                        print(f"   ⏭️ Skipping expensive raw data merging process")
-                        return True  # Exit early
+                        print(f"   ⚠️ Raw directory not found: {raw_dir}")
+                        return True
                 else:
-                    print(f"   ⚠️ Raw directory not found: {raw_dir}")
-                    print(f"   ⏭️ Skipping expensive raw data merging process")
-                    return True  # Exit early
-
-                # Continue to normal processing if we have new files
-                print(f"   🔄 Continuing with normal processing for new raw data...")
+                    print(f"   ⚠️ Could not read last processed segment from tracking file")
+                    return True
+            else:
+                print(f"🚫 NOT ENTERING PERFORMANCE OPTIMIZATION PATH")
+                print(f"   📋 Reason: existing_segments={len(existing_segments)}, reprocess_all={reprocess_all}")
 
             # If we still have existing segments (no new files found), use the latest one
             if existing_segments and not reprocess_all and not self.filter_filenames:
@@ -2545,9 +2556,24 @@ class FFT:
                 created_segment = existing_segments[-1]
                 print(f"   📊 Selected segment: {created_segment}")
 
-            if not existing_segments or reprocess_all:
-                # No existing segments or reprocess_all is True - do the normal raw data merging
-                print(f"🔄 Processing raw data (existing segments: {len(existing_segments)}, reprocess_all: {reprocess_all})")
+            print(f"🔍 Merge decision check:")
+            print(f"   📁 existing_segments: {len(existing_segments)}")
+            print(f"   🔄 reprocess_all: {reprocess_all}")
+            print(f"   📋 filter_filenames: {len(self.filter_filenames) if hasattr(self, 'filter_filenames') and self.filter_filenames else 0}")
+            print(f"   📋 filter_filenames exists: {hasattr(self, 'filter_filenames')}")
+            if hasattr(self, 'filter_filenames') and self.filter_filenames:
+                print(f"   📋 First few files: {[os.path.basename(f) for f in self.filter_filenames[:3]]}")
+            
+            if not existing_segments or reprocess_all or self.filter_filenames:
+                # No existing segments or reprocess_all is True or we have new files to process - do the normal raw data merging
+                print(f"✅ Proceeding with raw data merging")
+                print(f"🔄 Processing raw data (existing segments: {len(existing_segments)}, reprocess_all: {reprocess_all}, filter_filenames: {len(self.filter_filenames) if hasattr(self, 'filter_filenames') and self.filter_filenames else 0})")
+                
+                # Store segments count before merge to identify newly created segment
+                pre_merge_segments = []
+                if os.path.exists(segment_dir):
+                    pre_merge_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
+                
                 merge_result = self.merge_files(preserve_existing=True, time_shift=control["time_shift"], reprocess_all=reprocess_all, control=control)
 
                 if merge_result is None or merge_result[0] is None:
@@ -2557,23 +2583,78 @@ class FFT:
                 start_time, end_time = merge_result
                 print(f"✅ Files merged successfully: {start_time} to {end_time}")
 
-                # Find the newest segment file (the one just created)
+                # Find the segment file that was just created
+                print(f"   🔍 Looking for segment files in: {segment_dir}")
                 all_segments = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
+                print(f"   📁 Found {len(all_segments)} segment files: {all_segments[:5]}{'...' if len(all_segments) > 5 else ''}")
+                
                 if not all_segments:
                     print("❌ No segment files found after merge")
                     return False
 
-                # Get the most recently created segment file
-                all_segments.sort()  # Sort by filename (which includes timestamp)
-                created_segment = all_segments[-1]  # Latest by timestamp
-                print(f"📁 Processing newest segment file: {created_segment}")
+                if not os.path.exists(tracking_path):
+                    # When no tracking file exists, process the segment that was just created from merge
+                    # This should be the segment with the end_time from merge_result
+                    expected_segment = f"{end_time}.csv"
+                    if expected_segment in all_segments:
+                        created_segment = expected_segment
+                        print(f"📁 Processing newly created segment: {created_segment}")
+                    else:
+                        # Fallback: find the newest segment that wasn't there before merge
+                        new_segments = [s for s in all_segments if s not in pre_merge_segments]
+                        if new_segments:
+                            new_segments.sort()
+                            created_segment = new_segments[-1]
+                            print(f"📁 Processing newly created segment (fallback): {created_segment}")
+                        else:
+                            # Last resort: use the most recent segment
+                            all_segments.sort()
+                            created_segment = all_segments[-1]
+                            print(f"📁 Processing latest segment (last resort): {created_segment}")
+                else:
+                    # When tracking file exists, use the newly created segment from merge
+                    # This should be the segment with the end_time from merge_result
+                    expected_segment = f"{end_time}.csv"
+                    if expected_segment in all_segments:
+                        created_segment = expected_segment
+                        print(f"📁 Processing newly created segment (tracking exists): {created_segment}")
+                    else:
+                        # Fallback: find the newest segment that wasn't there before merge
+                        new_segments = [s for s in all_segments if s not in pre_merge_segments]
+                        if new_segments:
+                            new_segments.sort()
+                            created_segment = new_segments[-1]
+                            print(f"📁 Processing newly created segment (tracking fallback): {created_segment}")
+                        else:
+                            # Last resort: use the most recent segment by timestamp
+                            all_segments.sort()
+                            created_segment = all_segments[-1]
+                            print(f"📁 Processing latest segment (tracking last resort): {created_segment}")
+            else:
+                print(f"❌ NOT proceeding with raw data merging")
+                print(f"   📋 Reason: existing_segments={len(existing_segments)}, reprocess_all={reprocess_all}, filter_filenames={len(self.filter_filenames) if hasattr(self, 'filter_filenames') and self.filter_filenames else 0}")
 
             print(f"⚡ SEGMENT OPTIMIZATION COMPLETE")
 
+            # Debug: Check created_segment value
+            print(f"🔍 Debug: created_segment = {created_segment}")
+
             # Ensure we have a valid segment to process
             if created_segment is None:
-                print(f"❌ No segment available for processing")
-                return False
+                # Fallback: if no segment was created but we have existing segments, use the latest one
+                segment_dir = os.path.join(self.in_dir, "segment")
+                if os.path.exists(segment_dir):
+                    all_existing = [f for f in os.listdir(segment_dir) if f.endswith(".csv")]
+                    if all_existing:
+                        all_existing.sort()
+                        created_segment = all_existing[-1]
+                        print(f"🔄 Fallback: Using latest existing segment: {created_segment}")
+                    else:
+                        print(f"❌ No segment available for processing")
+                        return False
+                else:
+                    print(f"❌ No segment available for processing")
+                    return False
 
             # Process each mode using the newly created segment (or reprocess_all if enabled)
             for mode_code in modes_to_process:
