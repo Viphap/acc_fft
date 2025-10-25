@@ -1347,72 +1347,74 @@ class Process:
             record_timestamp_plus_7h = latest_record_timestamp + timedelta(hours=7)
             record_timestamp_str = record_timestamp_plus_7h.strftime("%Y-%m-%d %H:%M:%S")
             
-            # Create values dictionary with new frequency and amplitude data
-            values = {}
-            
-            # Add new frequency data
+            # Collect all unique timestamps from new records
+            all_new_timestamps = set()
             for column, freq_data in new_freq_data.items():
                 if isinstance(freq_data, dict) and freq_data:
-                    # Get the latest frequency value from new records
-                    latest_timestamp = max(freq_data.keys())
-                    values[column] = freq_data[latest_timestamp]
-            
-            # Add new amplitude data
+                    all_new_timestamps.update(freq_data.keys())
             for column, amp_data in new_amp_data.items():
                 if isinstance(amp_data, dict) and amp_data:
-                    # Get the latest amplitude value from new records
-                    latest_timestamp = max(amp_data.keys())
-                    values[column] = amp_data[latest_timestamp]
+                    all_new_timestamps.update(amp_data.keys())
             
-            # Add timestamp to values (record timestamp + 7 hours)
-            values["timestamp"] = record_timestamp_str
+            # Sort timestamps to process them in chronological order
+            sorted_timestamps = sorted(all_new_timestamps)
             
-            # Use current time as ts (integer timestamp)
-            current_time = datetime.now()
-            ts_int = int(current_time.timestamp() * 1000)  # Convert to milliseconds
+            print(f"📊 Publishing {len(sorted_timestamps)} new records from {sorted_timestamps[0]} to {sorted_timestamps[-1]}")
             
-            mqtt_data = {
-                "ts": ts_int,
-                "values": values
-            }
-            
-            # Convert to JSON
-            json_data = json.dumps(mqtt_data, indent=2)
-            
-            # Wait for connection to be established
-            time.sleep(1)  # Give time for connection callback to fire
-            
-            # Publish data
-            result = client.publish(topic, json_data, qos=1)
-            
-            if result.rc == mqtt.MQTT_ERR_SUCCESS:
-                print(f"📡 Publishing to MQTT: {topic}")
-                print(f"📊 Data size: {len(json_data)} bytes")
+            # Publish each new record as a separate MQTT message
+            for record_timestamp in sorted_timestamps:
+                # Create values dictionary for this specific timestamp
+                values = {}
                 
-                # Wait for publish callback to fire
-                time.sleep(1)
-                
-                # Update latest published timestamp in control.json
-                # Find the latest timestamp from the published data
-                latest_published_timestamp = None
+                # Add frequency data for this timestamp
                 for column, freq_data in new_freq_data.items():
-                    if isinstance(freq_data, dict) and freq_data:
-                        latest_timestamp = max(freq_data.keys())
-                        if latest_published_timestamp is None or latest_timestamp > latest_published_timestamp:
-                            latest_published_timestamp = latest_timestamp
+                    if isinstance(freq_data, dict) and record_timestamp in freq_data:
+                        values[column] = freq_data[record_timestamp]
                 
+                # Add amplitude data for this timestamp
                 for column, amp_data in new_amp_data.items():
-                    if isinstance(amp_data, dict) and amp_data:
-                        latest_timestamp = max(amp_data.keys())
-                        if latest_published_timestamp is None or latest_timestamp > latest_published_timestamp:
-                            latest_published_timestamp = latest_timestamp
+                    if isinstance(amp_data, dict) and record_timestamp in amp_data:
+                        values[column] = amp_data[record_timestamp]
                 
-                self.update_mqtt_tracking(control, mode_code, latest_published_timestamp)
+                # Add timestamp to values (record timestamp + 7 hours)
+                record_timestamp_plus_7h = record_timestamp + timedelta(hours=7)
+                record_timestamp_str = record_timestamp_plus_7h.strftime("%Y-%m-%d %H:%M:%S")
+                values["timestamp"] = record_timestamp_str
                 
-                return True
-            else:
-                print(f"❌ Failed to publish to MQTT: {result.rc}")
-                return False
+                # Use the record timestamp as ts (integer timestamp in milliseconds)
+                ts_int = int(record_timestamp.timestamp() * 1000)  # Convert to milliseconds
+                
+                mqtt_data = {
+                    "ts": ts_int,
+                    "values": values
+                }
+            
+                # Convert to JSON
+                json_data = json.dumps(mqtt_data, indent=2)
+                
+                # Wait for connection to be established
+                time.sleep(0.5)  # Give time for connection callback to fire
+                
+                # Publish data
+                result = client.publish(topic, json_data, qos=1)
+                
+                if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                    print(f"📡 Publishing record {record_timestamp} to MQTT: {topic}")
+                    print(f"📊 Data size: {len(json_data)} bytes")
+                    
+                    # Wait for publish callback to fire
+                    time.sleep(0.5)
+                else:
+                    print(f"❌ Failed to publish record {record_timestamp} to MQTT: {result.rc}")
+                    return False
+            
+            # Update latest published timestamp in control.json
+            # Use the latest timestamp from all published records
+            latest_published_timestamp = max(sorted_timestamps)
+            self.update_mqtt_tracking(control, mode_code, latest_published_timestamp)
+            
+            print(f"✅ Successfully published {len(sorted_timestamps)} new records")
+            return True
                 
         except Exception as e:
             print(f"❌ MQTT publish error: {e}")
@@ -1423,6 +1425,94 @@ class Process:
                 client.disconnect()
             except:
                 pass
+
+    def get_unpublished_data_for_mqtt(self, output_f, output_a, control, mode_code):
+        """
+        Read CSV files and get unpublished data for MQTT publishing.
+        
+        Args:
+            output_f (str): Path to frequency CSV file
+            output_a (str): Path to amplitude CSV file  
+            control (dict): Control configuration
+            mode_code (str): Mode code
+            
+        Returns:
+            dict: Data dictionary with frequency and amplitude data, or None if no unpublished data
+        """
+        try:
+            # Get latest published timestamp
+            mqtt_config = control.get("mqtt", {})
+            latest_published_key = f"latest_published_{mode_code}"
+            latest_published_str = mqtt_config.get(latest_published_key)
+            
+            if latest_published_str:
+                try:
+                    latest_published = datetime.strptime(latest_published_str, "%Y-%m-%d %H:%M:%S")
+                    print(f"📅 Last published: {latest_published}")
+                except ValueError:
+                    print(f"⚠️ Invalid latest_published format: {latest_published_str}")
+                    latest_published = None
+            else:
+                print(f"📅 No previous publish timestamp found for mode {mode_code}")
+                latest_published = None
+            
+            # Read frequency data
+            freq_data = {}
+            if os.path.exists(output_f):
+                try:
+                    freq_df = pd.read_csv(output_f, index_col=0)
+                    if not freq_df.empty:
+                        # Convert index to datetime
+                        freq_df.index = pd.to_datetime(freq_df.index)
+                        
+                        # Filter for unpublished records
+                        if latest_published is not None:
+                            unpublished_mask = freq_df.index > latest_published
+                            freq_df = freq_df[unpublished_mask]
+                        
+                        if not freq_df.empty:
+                            freq_data = freq_df.to_dict()
+                            print(f"📊 Found {len(freq_df)} unpublished frequency records")
+                        else:
+                            print(f"ℹ️ No unpublished frequency records found")
+                except Exception as e:
+                    print(f"⚠️ Error reading frequency data: {e}")
+            
+            # Read amplitude data
+            amp_data = {}
+            if os.path.exists(output_a):
+                try:
+                    amp_df = pd.read_csv(output_a, index_col=0)
+                    if not amp_df.empty:
+                        # Convert index to datetime
+                        amp_df.index = pd.to_datetime(amp_df.index)
+                        
+                        # Filter for unpublished records
+                        if latest_published is not None:
+                            unpublished_mask = amp_df.index > latest_published
+                            amp_df = amp_df[unpublished_mask]
+                        
+                        if not amp_df.empty:
+                            amp_data = amp_df.to_dict()
+                            print(f"📊 Found {len(amp_df)} unpublished amplitude records")
+                        else:
+                            print(f"ℹ️ No unpublished amplitude records found")
+                except Exception as e:
+                    print(f"⚠️ Error reading amplitude data: {e}")
+            
+            # Check if there are any unpublished records
+            if not freq_data and not amp_data:
+                print(f"ℹ️ No unpublished records found for mode {mode_code}")
+                return None
+            
+            return {
+                "frequency": freq_data,
+                "amplitude": amp_data
+            }
+            
+        except Exception as e:
+            print(f"❌ Error getting unpublished data: {e}")
+            return None
 
     def update_mqtt_tracking(self, control, mode_code, latest_timestamp=None):
         """
@@ -1786,11 +1876,10 @@ class Process:
             # Publish results to MQTT if enabled
             if control and mode_code:
                 print(f"📡 Publishing FFT results to MQTT for mode {mode_code}")
-                mqtt_data = {
-                    "frequency": freq_data.to_dict(),
-                    "amplitude": amp_data.to_dict()
-                }
-                self.publish_to_mqtt(mqtt_data, control, mode_code)
+                # Read all data from CSV files to get unpublished records
+                mqtt_data = self.get_unpublished_data_for_mqtt(output_f, output_a, control, mode_code)
+                if mqtt_data:
+                    self.publish_to_mqtt(mqtt_data, control, mode_code)
 
             print(f"✅ FFT analysis completed for {len(files_to_process)} segments")
             return data  # Return raw data for compatibility
@@ -2060,6 +2149,7 @@ if __name__ == "__main__":
 
     # Create Process instance
     process = Process(control["in_dir"], control["n_batches"], control["n_files"])
+    
 
     print(f"⚙️ STANDALONE PROCESS MODE")
     print(f"   📂 Input directory: {process.in_dir}")
