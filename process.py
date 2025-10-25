@@ -4,10 +4,22 @@ import re
 import time
 import argparse
 from datetime import datetime, timedelta
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import pytz
+try:
+    import matplotlib.pyplot as plt
+    MATPLOTLIB_AVAILABLE = True
+except ImportError:
+    MATPLOTLIB_AVAILABLE = False
+    print("WARNING: matplotlib not available - plotting disabled")
+try:
+    import numpy as np
+    import pandas as pd
+    import pytz
+    NUMPY_PANDAS_AVAILABLE = True
+except ImportError as e:
+    NUMPY_PANDAS_AVAILABLE = False
+    print(f"WARNING: Required libraries not available: {e}")
+    print("Please install numpy, pandas, and pytz to run this script")
+    exit(1)
 
 
 class Process:
@@ -120,25 +132,59 @@ class Process:
             return control["timestamp_column"]
         return "timestamp"  # Default
 
-    def round_timestamp_to_minute(self, timestamp):
+
+    def round_timestamp_to_15min_boundary(self, timestamp):
         """
-        Round a timestamp to the nearest minute.
+        Round a timestamp to the nearest 15-minute boundary (00, 15, 30, 45).
 
         Args:
             timestamp: datetime object to round
 
         Returns:
-            datetime: Rounded timestamp
+            datetime: Rounded timestamp to 15-minute boundary
         """
-        # Round to nearest minute: if seconds >= 30, round up to next minute
-        if timestamp.second >= 30:
-            # Round up: add the remaining seconds to get to next minute
-            rounded_timestamp = timestamp + timedelta(seconds=(60 - timestamp.second))
-            # Remove seconds and microseconds to get clean minute boundary
-            return rounded_timestamp.replace(second=0, microsecond=0)
-        else:
-            # Round down: just remove seconds and microseconds
+        # Get the minute component
+        minute = timestamp.minute
+        
+        # Round down to the nearest 15-minute boundary
+        rounded_minute = (minute // 15) * 15
+        
+        # Create new timestamp with rounded minute
+        rounded_timestamp = timestamp.replace(minute=rounded_minute, second=0, microsecond=0)
+        
+        return rounded_timestamp
+
+    def round_timestamp_to_next_15min_boundary(self, timestamp):
+        """
+        Round a timestamp to the next 15-minute boundary (00, 15, 30, 45).
+        If already on a boundary, keep it as is.
+
+        Args:
+            timestamp: datetime object to round
+
+        Returns:
+            datetime: Rounded timestamp to next 15-minute boundary
+        """
+        # Get the minute component
+        minute = timestamp.minute
+        
+        # Check if already on a 15-minute boundary
+        if minute % 15 == 0:
+            # Already on a boundary, just clean up seconds and microseconds
             return timestamp.replace(second=0, microsecond=0)
+        
+        # Round up to the next 15-minute boundary
+        rounded_minute = ((minute // 15) + 1) * 15
+        
+        # Handle hour rollover
+        if rounded_minute >= 60:
+            rounded_minute = 0
+            timestamp = timestamp + timedelta(hours=1)
+        
+        # Create new timestamp with rounded minute
+        rounded_timestamp = timestamp.replace(minute=rounded_minute, second=0, microsecond=0)
+        
+        return rounded_timestamp
 
     def get_column_freq_range(self, column_name, mode_cfg):
         """
@@ -256,14 +302,16 @@ class Process:
                 else:
                     print(f"📝 Process tracking file exists but is empty")
 
+        # Store the last processed timestamp for gap detection
+        self.last_processed_timestamp = last_processed_timestamp
+        
         # Find files for the next 15-minute interval after the last processed timestamp
         self.filter_filenames, self.current_interval_timestamp = self.find_next_15min_interval_files(last_processed_timestamp)
+        print(f"🔧 Set current_interval_timestamp to: {self.current_interval_timestamp}")
 
         if self.filter_filenames:
             print(f"📋 Selected {len(self.filter_filenames)} files for next 15-minute interval")
-            # Update tracking to the interval we're about to process
-            if self.current_interval_timestamp:
-                self.update_process_tracking(self.current_interval_timestamp)
+            # Don't update tracking here - wait until after processing is complete
         else:
             print(f"ℹ️ No new 15-minute intervals found")
             self.current_interval_timestamp = None
@@ -314,31 +362,132 @@ class Process:
         if last_processed_timestamp:
             print(f"🔍 Last processed: {last_processed_timestamp}")
 
-            # First priority: Look for the next available data after last processed
-            print(f"🔍 Scanning for next available data after: {last_processed_timestamp}")
+            # The last_processed_timestamp represents the start of the next interval to process
+            # So we should look for files in the interval starting from that timestamp
+            next_interval_timestamp = last_processed_timestamp
+            print(f"🎯 Looking for files in interval starting at: {next_interval_timestamp}")
+
+            # First, check if there's more data in the same hour as the last processed timestamp
+            last_processed_hour = last_processed_timestamp.replace(minute=0, second=0, microsecond=0)
+            
+            # Look for the hour folder containing the last processed timestamp
+            current_hour_folder = None
             for folder_timestamp, folder_path in hour_folders:
-                if folder_timestamp > last_processed_timestamp:
-                    # Check if this folder actually has CSV files
-                    if os.path.exists(folder_path):
-                        csv_files = [f for f in os.listdir(folder_path) if f.endswith('.csv')]
-                        if csv_files:
-                            next_hour_folder = (folder_timestamp, folder_path)
-                            next_interval_timestamp = folder_timestamp.replace(minute=0, second=0, microsecond=0)
-                            print(f"⏭️ Found next available data: {folder_timestamp}")
-                            break
+                if folder_timestamp == last_processed_hour:
+                    current_hour_folder = (folder_timestamp, folder_path)
+                    break
+
+            # Check if there are more 15-minute intervals in the current hour
+            if current_hour_folder:
+                folder_timestamp, folder_path = current_hour_folder
+                if os.path.exists(folder_path):
+                    csv_files = [f for f in os.listdir(folder_path) if f.endswith('.csv')]
+                    if csv_files:
+                        # Check if there are files within the next 15-minute interval
+                        interval_end = next_interval_timestamp + timedelta(minutes=15)
+                        files_in_next_interval = []
+                        for file in csv_files:
+                            file_timestamp = self.extract_timestamp_for_sorting(file)
+                            # Check if file falls within the next 15-minute interval
+                            if next_interval_timestamp <= file_timestamp < interval_end:
+                                files_in_next_interval.append(file)
+                        
+                        if files_in_next_interval:
+                            print(f"📂 Found {len(files_in_next_interval)} files in next 15-minute interval ({next_interval_timestamp} to {interval_end})")
+                            next_hour_folder = current_hour_folder
+                            print(f"⏭️ Processing next 15-minute interval in current hour: {next_interval_timestamp}")
+                        else:
+                            print(f"ℹ️ No files found in next 15-minute interval ({next_interval_timestamp} to {interval_end})")
+                            # Check if there are any files after the next interval in this hour
+                            files_after_next_interval = []
+                            for file in csv_files:
+                                file_timestamp = self.extract_timestamp_for_sorting(file)
+                                if file_timestamp >= interval_end:
+                                    files_after_next_interval.append(file)
+                            
+                            if files_after_next_interval:
+                                print(f"📂 Found {len(files_after_next_interval)} files after next interval in current hour")
+                                next_hour_folder = current_hour_folder
+                                print(f"⏭️ Processing next 15-minute interval in current hour: {next_interval_timestamp}")
+                            else:
+                                print(f"ℹ️ No more files in current hour after {next_interval_timestamp}")
+                                current_hour_folder = None
+
+            # If no more data in current hour, look for the next available hour
+            if not next_hour_folder:
+                print(f"🔍 No more data in current hour, looking for next available hour...")
+                gap_hours = []
+                
+                for folder_timestamp, folder_path in hour_folders:
+                    if folder_timestamp > last_processed_hour:
+                        # Check if this folder actually has CSV files
+                        if os.path.exists(folder_path):
+                            csv_files = [f for f in os.listdir(folder_path) if f.endswith('.csv')]
+                            if csv_files:
+                                gap_hours.append((folder_timestamp, folder_path, len(csv_files)))
+                
+                if gap_hours:
+                    # Find the next available hour with data
+                    next_folder_timestamp, next_folder_path, file_count = gap_hours[0]
+                    next_hour_folder = (next_folder_timestamp, next_folder_path)
+                    
+                    # Calculate the gap size
+                    gap_size = next_folder_timestamp - last_processed_hour
+                    gap_hours_count = gap_size.total_seconds() / 3600  # Convert to hours
+                    
+                    print(f"📊 Data gap detected: {gap_hours_count:.1f} hours missing")
+                    print(f"⏭️ Found next available hour: {next_folder_timestamp} ({file_count} files)")
+                    
+                    # Determine the appropriate starting interval based on available data
+                    # Check if there are files that match our expected next interval
+                    expected_next_interval = last_processed_timestamp + timedelta(minutes=15)
+                    files_in_expected_interval = []
+                    
+                    for file in csv_files:
+                        try:
+                            file_timestamp = self.extract_timestamp_for_sorting(file)
+                            interval_end = expected_next_interval + timedelta(minutes=15)
+                            if expected_next_interval <= file_timestamp < interval_end:
+                                files_in_expected_interval.append(file)
+                        except:
+                            continue
+                    
+                    if files_in_expected_interval:
+                        # Found data in the expected next interval - use it
+                        next_interval_timestamp = expected_next_interval
+                        print(f"✅ Found data in expected next interval: {next_interval_timestamp}")
+                    else:
+                        # No data in expected interval - start from the beginning of the next available hour
+                        next_interval_timestamp = next_folder_timestamp.replace(minute=0, second=0, microsecond=0)
+                        print(f"⚠️ No data in expected interval, starting from hour beginning: {next_interval_timestamp}")
+                else:
+                    print(f"ℹ️ No more hour folders with data found")
+                    return [], None
 
             # If no newer data found, we've processed everything
             if not next_hour_folder:
                 print(f"ℹ️ No newer data found - all data has been processed")
                 return [], None
         else:
-            # No tracking file, start with the earliest available data
-            print(f"📝 No tracking file found, starting from beginning")
+            # No tracking file, find the first available interval with data
+            print(f"📝 No tracking file found, looking for first available interval")
             if hour_folders:
-                earliest_hour = hour_folders[0][0]
-                next_interval_timestamp = earliest_hour.replace(minute=0, second=0, microsecond=0)
-                next_hour_folder = (hour_folders[0][0], hour_folders[0][1])
-                print(f"🎯 Starting with earliest available data: {next_interval_timestamp}")
+                # Find the first hour folder with data
+                for folder_timestamp, folder_path in hour_folders:
+                    if os.path.exists(folder_path):
+                        csv_files = [f for f in os.listdir(folder_path) if f.endswith('.csv')]
+                        if csv_files:
+                            # Get the earliest file timestamp and determine which 15-minute interval it falls into
+                            earliest_file_timestamp = self.extract_timestamp_for_sorting(csv_files[0])
+                            minutes_since_hour_start = earliest_file_timestamp.minute
+                            interval_start_minute = (minutes_since_hour_start // 15) * 15
+                            next_interval_timestamp = earliest_file_timestamp.replace(minute=interval_start_minute, second=0, microsecond=0)
+                            next_hour_folder = (folder_timestamp, folder_path)
+                            print(f"🎯 Starting with first available interval: {next_interval_timestamp}")
+                            break
+                else:
+                    print(f"ℹ️ No data folders found")
+                    return [], None
             else:
                 print(f"ℹ️ No data folders found")
                 return [], None
@@ -375,11 +524,17 @@ class Process:
                 next_folder_timestamp, next_folder_path = next_available_hour
                 print(f"⏭️ Jumping over data gap to next available hour: {next_folder_timestamp}")
 
-                # Start processing from the beginning of this hour (00 minutes)
-                next_interval_timestamp = next_folder_timestamp.replace(minute=0, second=0, microsecond=0)
+                # Start processing from the next consecutive interval, not the hour beginning
+                # The last_processed_timestamp represents the start of the next interval to process
+                if last_processed_timestamp:
+                    next_interval_timestamp = last_processed_timestamp
+                    # Round to 15-minute boundary to ensure we're on a proper interval
+                    next_interval_timestamp = self.round_timestamp_to_15min_boundary(next_interval_timestamp)
+                else:
+                    # No previous timestamp, start from hour beginning
+                    next_interval_timestamp = next_folder_timestamp.replace(minute=0, second=0, microsecond=0)
 
-                # Update tracking to reflect that we've jumped over the gap
-                self.update_process_tracking(next_interval_timestamp)
+                # Don't update tracking here - wait until after processing is complete
 
                 # Get files from this hour folder
                 all_hour_files = []
@@ -389,17 +544,45 @@ class Process:
                         all_hour_files.append(full_path)
 
                 if all_hour_files:
-                    # Sort and find files for the first 15-minute interval of this hour
+                    # Sort files by timestamp
                     all_hour_files.sort(key=lambda x: self.extract_timestamp_for_sorting(os.path.basename(x)))
 
+                    # Try to find files in the calculated next interval
                     interval_files = []
                     interval_end = next_interval_timestamp + timedelta(minutes=15)
+
+                    print(f"🔍 Looking for files in interval: {next_interval_timestamp} to {interval_end}")
 
                     for file_path in all_hour_files:
                         file_timestamp = self.extract_timestamp_for_sorting(os.path.basename(file_path))
                         if next_interval_timestamp <= file_timestamp < interval_end:
                             interval_files.append(file_path)
 
+                    # If no files found in the calculated interval, find the first available interval
+                    if not interval_files:
+                        print(f"⚠️ No files found in calculated interval, looking for first available interval...")
+                        
+                        # Get the earliest file timestamp and round to 15-minute boundary
+                        earliest_file_timestamp = self.extract_timestamp_for_sorting(os.path.basename(all_hour_files[0]))
+                        minutes_since_hour_start = earliest_file_timestamp.minute
+                        interval_start_minute = (minutes_since_hour_start // 15) * 15
+                        adjusted_interval_start = earliest_file_timestamp.replace(minute=interval_start_minute, second=0, microsecond=0)
+                        
+                        print(f"🔄 Adjusting to first available interval: {adjusted_interval_start}")
+                        print(f"⚠️ WARNING: Data gap detected! Processing files from {adjusted_interval_start} instead of {next_interval_timestamp}")
+                        
+                        # Update the interval to match the actual data being processed
+                        next_interval_timestamp = adjusted_interval_start
+                        interval_end = next_interval_timestamp + timedelta(minutes=15)
+                        print(f"🔧 Updated interval timestamp to match actual data: {next_interval_timestamp}")
+                        
+                        # Find files in the adjusted interval
+                        for file_path in all_hour_files:
+                            file_timestamp = self.extract_timestamp_for_sorting(os.path.basename(file_path))
+                            if next_interval_timestamp <= file_timestamp < interval_end:
+                                interval_files.append(file_path)
+
+                    print(f"📋 Found {len(interval_files)} files for interval {next_interval_timestamp} to {interval_end}")
                     return interval_files, next_interval_timestamp
                 else:
                     # Should not happen since we checked for files above
@@ -407,35 +590,69 @@ class Process:
             else:
                 # No more hour folders with data
                 print(f"ℹ️ No more data available after {next_interval_timestamp}")
-                # Update tracking to the last attempted interval to prevent getting stuck
-                if next_interval_timestamp:
-                    self.update_process_tracking(next_interval_timestamp)
+                # Don't update tracking here - this is just a search, not actual processing
                 return [], None
 
         # Sort all files by timestamp within the hour
         all_hour_files.sort(key=lambda x: self.extract_timestamp_for_sorting(os.path.basename(x)))
 
-        # When jumping to new data after a gap, adjust the interval start based on actual file timestamps
-        # Don't assume the hour starts at :00 - use the earliest file's timestamp rounded to 15-min boundary
-        try:
-            earliest_file_timestamp = self.extract_timestamp_for_sorting(os.path.basename(all_hour_files[0]))
-            # Round down to the nearest 15-minute boundary
-            minutes_since_hour_start = earliest_file_timestamp.minute
-            interval_start_minute = (minutes_since_hour_start // 15) * 15
-            actual_interval_start = earliest_file_timestamp.replace(minute=interval_start_minute, second=0, microsecond=0)
+        # Only adjust interval start if we don't already have a calculated next interval
+        # This prevents overriding the carefully calculated next 15-minute interval
+        if next_interval_timestamp is None:
+            # When jumping to new data after a gap, adjust the interval start based on actual file timestamps
+            # Don't assume the hour starts at :00 - use the earliest file's timestamp rounded to 15-min boundary
+            try:
+                earliest_file_timestamp = self.extract_timestamp_for_sorting(os.path.basename(all_hour_files[0]))
+                # Round down to the nearest 15-minute boundary
+                minutes_since_hour_start = earliest_file_timestamp.minute
+                interval_start_minute = (minutes_since_hour_start // 15) * 15
+                actual_interval_start = earliest_file_timestamp.replace(minute=interval_start_minute, second=0, microsecond=0)
 
-            print(f"🎯 Earliest file in hour: {earliest_file_timestamp}")
-            print(f"📅 Adjusted interval start: {actual_interval_start}")
+                print(f"🎯 Earliest file in hour: {earliest_file_timestamp}")
+                print(f"📅 Adjusted interval start: {actual_interval_start}")
 
-            next_interval_timestamp = actual_interval_start
-        except Exception as e:
-            print(f"⚠️ Could not determine earliest timestamp, using current interval: {e}")
+                next_interval_timestamp = actual_interval_start
+            except Exception as e:
+                print(f"⚠️ Could not determine earliest timestamp, using current interval: {e}")
+        else:
+            print(f"📅 Using calculated next interval: {next_interval_timestamp}")
 
         # Find files that fall within the current 15-minute interval
         interval_files = []
         interval_end = next_interval_timestamp + timedelta(minutes=15)
 
         print(f"📅 Processing 15-minute interval: {next_interval_timestamp} to {interval_end}")
+
+        # Debug: Show first few file timestamps to understand the data
+        print(f"🔍 Debug: Checking file timestamps in interval...")
+        print(f"   🎯 Looking for files between: {next_interval_timestamp} and {interval_end}")
+        debug_count = 0
+        for file_path in all_hour_files[:5]:  # Check first 5 files
+            filename = os.path.basename(file_path)
+            try:
+                file_timestamp = self.extract_timestamp_for_sorting(filename)
+                in_interval = next_interval_timestamp <= file_timestamp < interval_end
+                print(f"   📄 {filename}: {file_timestamp} (in interval: {in_interval})")
+                debug_count += 1
+            except Exception as e:
+                print(f"   ⚠️ Could not parse timestamp for {filename}: {e}")
+        
+        # Also show the range of timestamps in the hour folder
+        if all_hour_files:
+            timestamps = []
+            for file_path in all_hour_files:
+                filename = os.path.basename(file_path)
+                try:
+                    file_timestamp = self.extract_timestamp_for_sorting(filename)
+                    timestamps.append(file_timestamp)
+                except:
+                    continue
+            
+            if timestamps:
+                timestamps.sort()
+                print(f"   📊 Hour folder timestamp range: {timestamps[0]} to {timestamps[-1]}")
+                print(f"   📊 Total files in hour: {len(all_hour_files)}")
+                print(f"   📊 Files with valid timestamps: {len(timestamps)}")
 
         for file_path in all_hour_files:
             filename = os.path.basename(file_path)
@@ -447,6 +664,68 @@ class Process:
                 print(f"   ⚠️ Could not parse timestamp for {filename}: {e}")
 
         print(f"📋 Selected {len(interval_files)} files for processing")
+        
+        # If no files found in the calculated interval, try to find the first available interval in this hour
+        if len(interval_files) == 0 and all_hour_files:
+            print(f"⚠️ No files found in calculated interval, analyzing data gaps...")
+            
+            # Get all valid timestamps in the hour
+            valid_timestamps = []
+            for file_path in all_hour_files:
+                filename = os.path.basename(file_path)
+                try:
+                    file_timestamp = self.extract_timestamp_for_sorting(filename)
+                    valid_timestamps.append((file_timestamp, file_path))
+                except:
+                    continue
+            
+            if valid_timestamps:
+                # Sort by timestamp
+                valid_timestamps.sort(key=lambda x: x[0])
+                earliest_timestamp = valid_timestamps[0][0]
+                latest_timestamp = valid_timestamps[-1][0]
+                
+                print(f"📊 Hour data range: {earliest_timestamp} to {latest_timestamp}")
+                
+                # Check if there's a gap between expected and actual data
+                expected_next = last_processed_timestamp + timedelta(minutes=15) if last_processed_timestamp else None
+                if expected_next and earliest_timestamp > expected_next:
+                    gap_duration = earliest_timestamp - expected_next
+                    gap_minutes = gap_duration.total_seconds() / 60
+                    print(f"📊 Data gap: {gap_minutes:.1f} minutes between expected ({expected_next}) and actual ({earliest_timestamp})")
+                
+                # Round down to the nearest 15-minute boundary
+                minutes_since_hour_start = earliest_timestamp.minute
+                interval_start_minute = (minutes_since_hour_start // 15) * 15
+                adjusted_interval_start = earliest_timestamp.replace(minute=interval_start_minute, second=0, microsecond=0)
+                
+                print(f"🔄 Adjusting interval to first available data: {adjusted_interval_start}")
+                
+                # Update the interval
+                next_interval_timestamp = adjusted_interval_start
+                interval_end = next_interval_timestamp + timedelta(minutes=15)
+                
+                # Find files in the adjusted interval
+                interval_files = []
+                for file_timestamp, file_path in valid_timestamps:
+                    if next_interval_timestamp <= file_timestamp < interval_end:
+                        interval_files.append(file_path)
+                
+                print(f"📅 Adjusted interval: {next_interval_timestamp} to {interval_end}")
+                print(f"📋 Selected {len(interval_files)} files for adjusted interval")
+                
+                # If still no files, try the next 15-minute interval
+                if len(interval_files) == 0:
+                    print(f"⚠️ Still no files in adjusted interval, trying next 15-minute interval...")
+                    next_interval_timestamp = adjusted_interval_start + timedelta(minutes=15)
+                    interval_end = next_interval_timestamp + timedelta(minutes=15)
+                    
+                    for file_timestamp, file_path in valid_timestamps:
+                        if next_interval_timestamp <= file_timestamp < interval_end:
+                            interval_files.append(file_path)
+                    
+                    print(f"📅 Next interval: {next_interval_timestamp} to {interval_end}")
+                    print(f"📋 Selected {len(interval_files)} files for next interval")
 
         return interval_files, next_interval_timestamp
 
@@ -799,6 +1078,7 @@ class Process:
                 if hasattr(self, 'current_interval_timestamp') and self.current_interval_timestamp:
                     interval_start = self.current_interval_timestamp
                     interval_end = self.current_interval_timestamp + timedelta(minutes=15)
+                    print(f"🔍 Filtering data to interval: {interval_start} to {interval_end}")
 
                     # Filter data to only include timestamps within the intended interval
                     mask = (concatenated_segment.index >= interval_start) & (concatenated_segment.index < interval_end)
@@ -861,17 +1141,21 @@ class Process:
                             processed_segments.append(segment_filename)
 
         if processed_segments:
-            # Update tracking to the end of the last processed interval
-            # This ensures next run starts looking for data after this interval
+            # Update tracking to the end of the processed interval
+            # This ensures next run starts looking for the next 15-minute interval
             if hasattr(self, 'current_interval_timestamp') and self.current_interval_timestamp:
-                # Advance to the end of the current interval (15 minutes later)
-                next_tracking_timestamp = self.current_interval_timestamp + timedelta(minutes=15)
+                # Update tracking to the end of the current interval
+                interval_end = self.current_interval_timestamp + timedelta(minutes=15)
+                next_tracking_timestamp = self.round_timestamp_to_next_15min_boundary(interval_end)
+                print(f"🔧 Tracking timestamp calculation: {self.current_interval_timestamp} + 15min = {interval_end} -> {next_tracking_timestamp}")
                 self.update_process_tracking(next_tracking_timestamp)
+                print(f"📝 Updated tracking to: {next_tracking_timestamp} (end of processed interval)")
             else:
-                # Fallback: advance 15 minutes from the last processed segment timestamp
+                # Fallback: use the last processed segment timestamp
                 last_segment_ts = self.extract_timestamp_for_sorting(processed_segments[-1])
-                next_tracking_timestamp = last_segment_ts + timedelta(minutes=15)
+                next_tracking_timestamp = self.round_timestamp_to_15min_boundary(last_segment_ts)
                 self.update_process_tracking(next_tracking_timestamp)
+                print(f"📝 Updated tracking to: {next_tracking_timestamp} (fallback from segment filename)")
 
             # Return actual time range from the segment data
             # Don't assume 15-minute segments - get actual data boundaries
@@ -921,8 +1205,10 @@ class Process:
                 # Write the timestamp in a readable format
                 f.write(f"{processed_timestamp.strftime('%Y-%m-%d %H:%M:%S')}\n")
             print(f"📝 Updated process tracking: {processed_timestamp.strftime('%Y-%m-%d %H:%M:%S')}")
+            print(f"📝 Next run will look for interval starting at: {processed_timestamp}")
         except Exception as e:
             print(f"⚠️ Failed to update process tracking: {e}")
+
 
     def get_already_processed_segments(self, output_f, output_a):
         """
@@ -973,111 +1259,8 @@ class Process:
 
         return processed_segments
 
-    def verify_and_update_last_segment(self, modes_to_process, control):
-        """
-        Verify and update the last processed segment across all modes.
 
-        Args:
-            modes_to_process: List of mode codes
-            control: Control configuration
 
-        Returns:
-            str: Last processed segment name
-        """
-        last_segments = []
-
-        for mode_code in modes_to_process:
-            output_f = f"output_f_{mode_code}.csv"
-            output_a = f"output_a_{mode_code}.csv"
-
-            processed_segments = self.get_already_processed_segments(output_f, output_a)
-            if processed_segments:
-                # Find the latest processed segment for this mode
-                sorted_segments = sorted(processed_segments,
-                                       key=lambda x: self.extract_timestamp_for_sorting(x))
-                if sorted_segments:
-                    last_segments.append(sorted_segments[-1])
-
-        if last_segments:
-            # Return the earliest last segment (to ensure we don't miss anything)
-            sorted_last = sorted(last_segments, key=lambda x: self.extract_timestamp_for_sorting(x))
-            return sorted_last[0]
-
-        return None
-
-    def process_files_in_chunks(self, all_files, chunk_size=None):
-        """
-        Process files in chunks to handle large datasets.
-
-        Args:
-            all_files: List of all files to process
-            chunk_size: Size of each chunk (default: n_files)
-
-        Returns:
-            list: List of file chunks
-        """
-        if chunk_size is None:
-            chunk_size = self.n_files
-
-        chunks = []
-        for i in range(0, len(all_files), chunk_size):
-            chunk = all_files[i:i + chunk_size]
-            chunks.append(chunk)
-
-        return chunks
-
-    def process_15min_intervals(self, all_files, last_processed_file=None):
-        """
-        Process files in 15-minute intervals.
-
-        Args:
-            all_files: List of all files to process
-            last_processed_file: Last processed file name
-
-        Returns:
-            list: Files grouped by 15-minute intervals
-        """
-        if not all_files:
-            return []
-
-        # Sort files by timestamp
-        sorted_files = sorted(all_files, key=lambda x: self.extract_timestamp_for_sorting(x))
-
-        # Find start index after last processed file
-        start_index = 0
-        if last_processed_file:
-            last_ts = self.extract_timestamp_for_sorting(last_processed_file)
-            for i, filename in enumerate(sorted_files):
-                if self.extract_timestamp_for_sorting(filename) > last_ts:
-                    start_index = i
-                    break
-
-        # Group remaining files into 15-minute intervals
-        intervals = []
-        current_interval = []
-        current_interval_start = None
-
-        for i in range(start_index, len(sorted_files)):
-            filename = sorted_files[i]
-            timestamp = self.extract_timestamp_for_sorting(filename)
-
-            # Calculate which 15-minute interval this file belongs to
-            interval_minute = (timestamp.minute // 15) * 15
-            interval_start = timestamp.replace(minute=interval_minute, second=0, microsecond=0)
-
-            if interval_start != current_interval_start:
-                if current_interval:
-                    intervals.append(current_interval)
-                current_interval = [filename]
-                current_interval_start = interval_start
-            else:
-                current_interval.append(filename)
-
-        # Add the last interval
-        if current_interval:
-            intervals.append(current_interval)
-
-        return intervals
 
     def compute_fft(self, sampling_rate=100, mode_cfg=None, output_a="output_a.csv",
                    output_f="output_f.csv", save_plots=True, reprocess_all=False,
@@ -1312,12 +1495,16 @@ class Process:
                                 segment_timestamp = datetime.now()
 
                     # Use the interval end time as the timestamp for output CSV indexing
-                    # This ensures consistent timestamps at 15-minute boundaries
+                    # This ensures consistent timestamps at 15-minute boundaries (00, 15, 30, 45)
                     if hasattr(self, 'current_interval_timestamp') and self.current_interval_timestamp:
-                        output_timestamp = self.current_interval_timestamp + timedelta(minutes=15)
+                        # Use the end of the current interval (rounded to next 15-minute boundary)
+                        interval_end = self.current_interval_timestamp + timedelta(minutes=15)
+                        output_timestamp = self.round_timestamp_to_next_15min_boundary(interval_end)
+                        print(f"🔧 FFT Output timestamp calculation: {self.current_interval_timestamp} + 15min = {interval_end} -> {output_timestamp}")
                     else:
                         # Fallback to rounded segment timestamp if no interval info available
-                        output_timestamp = self.round_timestamp_to_minute(segment_timestamp)
+                        output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
+                        print(f"🔧 FFT Output timestamp fallback: {segment_timestamp} -> {output_timestamp}")
 
                     if column_name not in fft_results:
                         fft_results[column_name] = {
@@ -1329,7 +1516,7 @@ class Process:
                     fft_results[column_name]['amplitude'][output_timestamp] = dominant_amplitude
 
                     # Generate plot if requested
-                    if save_plots:
+                    if save_plots and MATPLOTLIB_AVAILABLE:
                         self.save_fft_plot(column_name, freqs_filtered, magnitude_filtered,
                                          dominant_freq, dominant_amplitude, output_timestamp,
                                          min_freq, max_freq, mode_code, batch_number)
@@ -1377,6 +1564,10 @@ class Process:
             mode_code: Mode code for filename
             batch_number: Batch number for filename
         """
+        if not MATPLOTLIB_AVAILABLE:
+            print(f"   WARNING: Cannot save plot for {column_name}: matplotlib not available")
+            return
+            
         try:
             plots_dir = os.path.join(self.in_dir, "plots")
             os.makedirs(plots_dir, exist_ok=True)
