@@ -1775,26 +1775,24 @@ class Process:
                     # Detrend the data (remove linear trend)
                     column_data_detrended = column_data - column_data.mean()
 
-                    # Apply window function (Hanning)
-                    window = np.hanning(len(column_data_detrended))
-                    column_data_windowed = column_data_detrended * window
-
                     # Compute FFT
-                    fft_values = np.fft.fft(column_data_windowed)
-                    freqs = np.fft.fftfreq(len(fft_values), d=1/sampling_rate)
+                    n = len(column_data_detrended)
+                    fft_values = np.fft.fft(column_data_detrended)
+                    freqs = np.fft.fftfreq(n, d=1/sampling_rate)[: n//2]
 
                     # Get magnitude (amplitude)
-                    magnitude = np.abs(fft_values)
+                    magnitude = np.abs(fft_values)[: n//2] / n
+
+                    # Skip DC component
+                    freqs = freqs[1:]
+                    magnitude = magnitude[1:]
 
                     # Only keep positive frequencies and apply frequency filter
-                    positive_freq_mask = freqs > 0
-                    freqs_positive = freqs[positive_freq_mask]
-                    magnitude_positive = magnitude[positive_freq_mask]
 
                     # Apply frequency range filter
-                    freq_range_mask = (freqs_positive >= min_freq) & (freqs_positive <= max_freq)
-                    freqs_filtered = freqs_positive[freq_range_mask]
-                    magnitude_filtered = magnitude_positive[freq_range_mask]
+                    freq_range_mask = (freqs >= min_freq) & (freqs <= max_freq)
+                    freqs_filtered = freqs[freq_range_mask]
+                    magnitude_filtered = magnitude[freq_range_mask]
 
                     if len(freqs_filtered) == 0:
                         print(f"   ⚠️ No frequencies in range {min_freq}-{max_freq} Hz for {column_name}")
