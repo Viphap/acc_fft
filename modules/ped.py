@@ -1,7 +1,7 @@
 import os
 import shutil
 
-project_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).replace("\\", "/") + "/"
+project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__))).replace("\\", "/") + "/"
 
 def delete_old_data_keep_last_days(base_folder, keep_last_days=3):
     """
