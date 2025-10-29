@@ -3,6 +3,7 @@ import datetime
 import shutil
 import numpy as np
 import math
+import time
 
 def run_decode_noninteractive(dat_path):
     """
@@ -27,24 +28,40 @@ def run_decode_noninteractive(dat_path):
     if exe_path is None:
         raise FileNotFoundError("DecodeBin2Ascii.exe not found in working dir or modules folder")
 
-    # Build a small PowerShell script inline: start, auto-OK, then wait for exit
-    ps = r"$wshell=New-Object -ComObject WScript.Shell;"
-    ps += r"$p=Start-Process -FilePath '" + exe_path.replace("\\","/") + r"' -ArgumentList '" + dat_abs.replace("\\","/") + r"' -WindowStyle Hidden -PassThru;"
-    ps += r"Start-Sleep -Milliseconds 800;"
-    ps += r"$wshell.SendKeys('{ENTER}');"
-    ps += r"Wait-Process -Id $p.Id;"
+    # Start the decode process in hidden mode
+    ps = r"Start-Process -FilePath '" + exe_path.replace("\\","/") + r"' -ArgumentList '" + dat_abs.replace("\\","/") + r"' -WindowStyle Hidden"
 
     subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], check=True)
 
     # Wait for output file to appear (up to 60s)
-    deadline = _time.time() + 60
-    while not _os.path.exists(out_txt) and _time.time() < deadline:
-        _time.sleep(0.2)
-    if not _os.path.exists(out_txt):
+    deadline = time.time() + 60
+    while not os.path.exists(out_txt) and time.time() < deadline:
+        time.sleep(0.2)
+    if not os.path.exists(out_txt):
         raise FileNotFoundError(f"Expected output not found: {out_txt}")
 
-    # Small grace period to ensure handles are closed by the process
-    _time.sleep(0.5)
+    # Wait for the process to finish naturally, or kill it after a timeout
+    process_deadline = time.time() + 10  # Give it 10 more seconds to complete
+    while time.time() < process_deadline:
+        try:
+            # Check if DecodeBin2Ascii.exe is still running
+            result = subprocess.run(["tasklist", "/FI", "IMAGENAME eq DecodeBin2Ascii.exe", "/NH"],
+                                   capture_output=True, text=True)
+            if "DecodeBin2Ascii.exe" not in result.stdout:
+                # Process has finished naturally
+                break
+        except:
+            pass
+        time.sleep(0.5)
+
+    # Kill any remaining DecodeBin2Ascii.exe processes to avoid dialog
+    try:
+        subprocess.run(["taskkill", "/IM", "DecodeBin2Ascii.exe", "/F"], check=False)
+    except subprocess.CalledProcessError:
+        pass  # Process might already be gone
+
+    # Longer grace period to ensure files are fully written and handles are closed
+    time.sleep(3.0)
 
 
 if __name__ == "__main__":
@@ -91,9 +108,20 @@ if __name__ == "__main__":
         # clean up temporary files
         # os.remove(pathTreatment + '/result.dat')
         # os.remove(pathTreatment + '/result_2.dat')
-        # format result.dat.txt for numpy
-        treatFile = open(pathTreatment + '/result.dat.txt', 'r+')
-        treatFile_2 = open(pathTreatment + '/result_2.dat.txt', 'r+')
+        # format result.dat.txt for numpy with retry for file locking
+        max_retries = 5
+        for attempt in range(max_retries):
+            try:
+                treatFile = open(pathTreatment + '/result.dat.txt', 'r+')
+                treatFile_2 = open(pathTreatment + '/result_2.dat.txt', 'r+')
+                break  # Success, exit retry loop
+            except PermissionError:
+                if attempt < max_retries - 1:
+                    print(f"File locked, retrying in 1 second... (attempt {attempt + 1}/{max_retries})")
+                    time.sleep(1.0)
+                else:
+                    raise  # Re-raise the exception if all retries failed
+
         break_line='***************************************'
         str_Qbloxx_1='NameLen: 12 / Name: Courant 1/1 / DataDirection: 0 / DataType: 8 / FieldLength: 8 / Precision: 3 / UnitLen: 2 / Unit: g / AddDataLen: 43 / Type: 1 / StructureID: 2 / AddData:'
         str_Qbloxx_4='NameLen: 12 / Name: Courant 1/4 / DataDirection: 0 / DataType: 8 / FieldLength: 8 / Precision: 3 / UnitLen: 2 / Unit: g / AddDataLen: 43 / Type: 1 / StructureID: 2 / AddData:'
