@@ -89,8 +89,8 @@ if __name__ == "__main__":
         run_decode_noninteractive(pathTreatment + '/result.dat')
         run_decode_noninteractive(pathTreatment + '/result_2.dat')
         # clean up temporary files
-        os.remove(pathTreatment + '/result.dat')
-        os.remove(pathTreatment + '/result_2.dat')
+        # os.remove(pathTreatment + '/result.dat')
+        # os.remove(pathTreatment + '/result_2.dat')
         # format result.dat.txt for numpy
         treatFile = open(pathTreatment + '/result.dat.txt', 'r+')
         treatFile_2 = open(pathTreatment + '/result_2.dat.txt', 'r+')
@@ -189,3 +189,7 @@ if __name__ == "__main__":
             resultFile = open('FinalData/Accelerometre_Gantner.dat', 'a')
         line = ('\n\"{}\",0'+datastring).format(date)
         resultFile.write(line)
+        # ensure immediate flush to disk
+        resultFile.flush()
+        os.fsync(resultFile.fileno())
+        resultFile.close()
