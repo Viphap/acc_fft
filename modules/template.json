@@ -40,5 +40,6 @@
     "n_batches": 1,
     "reprocess_all": true,
     "save_plots": false,
-    "skip_rows": []
+    "skip_rows": [],
+    "mode_attention": []
 }
