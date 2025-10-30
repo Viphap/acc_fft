@@ -52,17 +52,14 @@ class Process:
         self.last_downloaded_filename = None
 
         # Hard-coded parameters
-        self.min_freq = 0.4                 # Ignore very low freq
-        self.welch_nperseg = 1024           # Smaller -> smoother PSD
+        self.min_freq = 0.1                 # Ignore very low freq
+        self.welch_nperseg = 2000           # Smaller -> smoother PSD
         self.welch_overlap = 0.75           # High overlap for smoothing
-        self.median_window_s = 0.5          # seconds for rolling median detrend
-        self.snr_band_hz = 0.5              # Hz half band for noise estimation
-        self.snr_threshold_db = 6.0
-        self.smooth_psd_window = 7          # Moving-average smoothing over PSD
+        self.snr_band_hz = 1.5              # Hz half band for noise estimation
+        self.smooth_psd_window = 1          # Moving-average smoothing over PSD
         self.detrend_threshold = 0.1 # trend detection threshold
         self.fc = 0.2                # high-pass cutoff frequency (Hz)
-        self.rolling_window = int(100 * 10)  # 10-second median window
-        self.track_tolerance = 0.05   # 5% tolerance for adaptive tracking (PSD)
+        self.rolling_window = 1000  # 10-second median window
 
     def butter_highpass(self, sig, fc, fs, order=3):
         """Apply Butterworth high-pass filter."""
@@ -1857,7 +1854,7 @@ class Process:
                                        window="hann", scaling="density")
                         Pxx = self.smooth_psd(Pxx, window=self.smooth_psd_window)
 
-                        valid = f >= self.min_freq
+                        valid = (f >= self.min_freq) & (f <= sampling_rate/2)
                         if np.any(valid):
                             f_valid = f[valid]
                             Pxx_valid = Pxx[valid]
@@ -1869,7 +1866,7 @@ class Process:
                                 peaks = []
                                 for i in pidx:
                                     snr_db = self.compute_snr(f_valid, Pxx_valid, i, self.snr_band_hz)
-                                    if not np.isnan(snr_db) and snr_db >= self.snr_threshold_db:
+                                    if not np.isnan(snr_db):
                                         peaks.append((f_valid[i], Pxx_valid[i], snr_db))
 
                                 if peaks:
