@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import glob
 import threading
 import time
+import argparse
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -1045,7 +1046,7 @@ class FFT:
         
         return df_freq_fitted, df_amp_fitted
 
-    def publish_mqtt_results(self, control, output_a, output_f, mode_code):
+    def publish_mqtt_results(self, control, output_a, output_f, mode_code, republish=False):
         """
         Publish FFT results to MQTT.
         
@@ -1118,12 +1119,18 @@ class FFT:
                     # Round timestamps to 15-minute intervals for comparison
                     df.index = df.index.map(self._round_timestamp_to_15min)
 
-                    # Filter data to only include records after the latest published timestamp
+                    # Filter data based on latest_published and mode
                     if latest_published:
                         latest_published_dt = pd.to_datetime(latest_published)
                         latest_published_dt = self._round_timestamp_to_15min(latest_published_dt)
-                        df = df[df.index > latest_published_dt]
-                        print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
+                        if republish:
+                            # Republish mode: include data from the stored latest_published timestamp onward
+                            df = df[df.index >= latest_published_dt]
+                            print(f"[Republish] Filtering {file}: found {len(df)} records from and after {latest_published}")
+                        else:
+                            # Normal mode: only publish data strictly newer than latest_published
+                            df = df[df.index > latest_published_dt]
+                            print(f"Filtering {file}: found {len(df)} new records after {latest_published}")
                     else:
                         print(f"No previous latest publish timestamp found for mode {mode_code}, publishing all {len(df)} records from {file}")
                     
@@ -1225,8 +1232,21 @@ class FFT:
             print(f"Error in MQTT publishing: {e}")
 
 
+def _parse_args():
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(description="FFT processing and MQTT publishing")
+    parser.add_argument(
+        "--republish",
+        action="store_true",
+        help="Republish from the stored latest_published_* timestamp (inclusive)",
+    )
+    return parser.parse_args()
+
+
 # --- MAIN ENTRY POINT ---
 if __name__ == "__main__":
+    args = _parse_args()
+
     # Read configuration
     with open("fetch.json", "r") as f:
         fetch_config = json.load(f)
@@ -1291,6 +1311,10 @@ if __name__ == "__main__":
         except Exception:
             modes_to_process.append(str(m))
     
+    # Republish flag from CLI: when True, publish starting from (and including)
+    # the stored latest_published_* timestamp instead of strictly after it.
+    republish_mode = bool(getattr(args, "republish", False))
+
     # Compute FFT for each mode
     for mode_code in modes_to_process:
         mode_cfg = control.get("mode", {}).get(mode_code)
@@ -1324,6 +1348,6 @@ if __name__ == "__main__":
             df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
         
         # Publish results to MQTT
-        fft.publish_mqtt_results(control, output_a, output_f, mode_code)
+        fft.publish_mqtt_results(control, output_a, output_f, mode_code, republish=republish_mode)
     
     print("\n=== FFT Processing Complete ===")
