@@ -1238,7 +1238,7 @@ def _parse_args():
     parser.add_argument(
         "--republish",
         action="store_true",
-        help="Republish from the stored latest_published_* timestamp (inclusive)",
+        help="Run in republish-only mode: read existing FFT CSVs and publish from the stored latest_published_* timestamp (inclusive)",
     )
     return parser.parse_args()
 
@@ -1285,23 +1285,6 @@ if __name__ == "__main__":
     elif 'error' in status['raw_tracking_info']:
         print(f"⚠️ Control.json tracking error: {status['raw_tracking_info']['error']}")
     
-    # Check if we should reprocess all existing segments
-    reprocess_all = control.get("reprocess_all", False)
-    
-    if reprocess_all:
-        print("=== Reprocessing All Existing Segments ===")
-        # When reprocessing all, we don't need to process new segments first
-        # The compute_fft method will handle processing all existing segment files
-        processed_segments = []  # Empty list since we're not processing new segments
-        has_new_segments = True  # treat as work to do
-    else:
-        # Process new segments
-        print("=== Processing New Segments ===")
-        processed_segments = fft.process_new_segments()
-        has_new_segments = len(processed_segments) > 0
-        if not has_new_segments:
-            print("No new segments to process. Will skip FFT computation and proceed to publishing.")
-    
     # Prepare modes to process from control.json
     modes_to_process_raw = control.get("mode_to_process", [])
     modes_to_process = []
@@ -1311,43 +1294,75 @@ if __name__ == "__main__":
         except Exception:
             modes_to_process.append(str(m))
     
-    # Republish flag from CLI: when True, publish starting from (and including)
-    # the stored latest_published_* timestamp instead of strictly after it.
-    republish_mode = bool(getattr(args, "republish", False))
+    # Branch between normal processing mode and republish-only mode
+    if args.republish:
+        print("\n=== REPUBLISH-ONLY MODE ===")
+        print("Skipping segment detection and FFT computation; will publish directly from existing FFT CSVs.")
 
-    # Compute FFT for each mode
-    for mode_code in modes_to_process:
-        mode_cfg = control.get("mode", {}).get(mode_code)
-        if not mode_cfg:
-            print(f"Skipping mode {mode_code}: no config found in control.json")
-            continue
+        # In republish-only mode we do NOT touch segments or raw tracking; we only
+        # read the existing FFT outputs and publish from latest_published_* onward.
+        for mode_code in modes_to_process:
+            mode_cfg = control.get("mode", {}).get(mode_code)
+            if not mode_cfg:
+                print(f"Skipping mode {mode_code}: no config found in control.json")
+                continue
 
-        freq_min = float(mode_cfg.get("min", 0.5))
-        freq_max = float(mode_cfg.get("max", 1.0))
+            output_a = f"output_a_{mode_code}.csv"
+            output_f = f"output_f_{mode_code}.csv"
 
-        output_a = f"output_a_{mode_code}.csv"
-        output_f = f"output_f_{mode_code}.csv"
-
-        df_raw = None
-        if has_new_segments or reprocess_all:
-            print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
-            df_raw = fft.compute_fft(
-                freq_min=freq_min,
-                freq_max=freq_max,
-                output_a=output_a,
-                output_f=output_f,
-                save_plots=control.get("save_plots", False),
-                reprocess_all=reprocess_all,
-            )
+            fft.publish_mqtt_results(control, output_a, output_f, mode_code, republish=True)
+    else:
+        # === NORMAL PROCESSING MODE ===
+        # Check if we should reprocess all existing segments
+        reprocess_all = control.get("reprocess_all", False)
+        
+        if reprocess_all:
+            print("=== Reprocessing All Existing Segments ===")
+            # When reprocessing all, we don't need to process new segments first
+            # The compute_fft method will handle processing all existing segment files
+            processed_segments = []  # Empty list since we're not processing new segments
+            has_new_segments = True  # treat as work to do
         else:
-            print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")
-        
-        # Apply timestamp trend fitting to the generated output files
-        if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
-            print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
-            df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
-        
-        # Publish results to MQTT
-        fft.publish_mqtt_results(control, output_a, output_f, mode_code, republish=republish_mode)
+            # Process new segments
+            print("=== Processing New Segments ===")
+            processed_segments = fft.process_new_segments()
+            has_new_segments = len(processed_segments) > 0
+            if not has_new_segments:
+                print("No new segments to process. Will skip FFT computation and proceed to publishing.")
+
+        # Compute FFT for each mode
+        for mode_code in modes_to_process:
+            mode_cfg = control.get("mode", {}).get(mode_code)
+            if not mode_cfg:
+                print(f"Skipping mode {mode_code}: no config found in control.json")
+                continue
+
+            freq_min = float(mode_cfg.get("min", 0.5))
+            freq_max = float(mode_cfg.get("max", 1.0))
+
+            output_a = f"output_a_{mode_code}.csv"
+            output_f = f"output_f_{mode_code}.csv"
+
+            df_raw = None
+            if has_new_segments or reprocess_all:
+                print(f"\n=== Processing mode {mode_code} with band [{freq_min}, {freq_max}] Hz ===")
+                df_raw = fft.compute_fft(
+                    freq_min=freq_min,
+                    freq_max=freq_max,
+                    output_a=output_a,
+                    output_f=output_f,
+                    save_plots=control.get("save_plots", False),
+                    reprocess_all=reprocess_all,
+                )
+            else:
+                print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")
+            
+            # Apply timestamp trend fitting to the generated output files
+            if df_raw is not None and (os.path.exists(output_a) or os.path.exists(output_f)):
+                print(f"\n=== Applying timestamp trend fitting for mode {mode_code} ===")
+                df_freq_fitted, df_amp_fitted = fft.apply_timestamp_trend_fitting(output_a, output_f)
+            
+            # Publish results to MQTT (normal incremental publish)
+            fft.publish_mqtt_results(control, output_a, output_f, mode_code, republish=False)
     
     print("\n=== FFT Processing Complete ===")
