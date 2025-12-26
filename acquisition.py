@@ -287,7 +287,7 @@ class DataAcquisition:
                 
                 # Process each row
                 for index, row in df_segment.iterrows():
-                    timestamp_dt = row['TIMESTAMP_DT'] - timedelta(hours=7)
+                    timestamp_dt = row['TIMESTAMP_DT']
                     
                     # Keep original timestamp with millisecond precision
                     timestamp_str = timestamp_dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]  # Keep milliseconds
