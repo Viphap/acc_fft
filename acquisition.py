@@ -240,7 +240,7 @@ class DataAcquisition:
             os.makedirs(folder_path, exist_ok=True)
             
             # Use local time for filename
-            filename = f"daq_data_{self.current_interval_start.strftime('%Y%m%d_%H%M%S')}.csv"
+            filename = f"daq_data_{(self.current_interval_start - timedelta(hours=7)).strftime('%Y%m%d_%H%M%S')}.csv"
             filepath = os.path.join(folder_path, filename)
             
             self.current_csv_file = open(filepath, 'a', newline='', encoding='utf-8')
