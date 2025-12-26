@@ -220,7 +220,7 @@ class DataAcquisition:
         interval_start_seconds = int(timestamp_seconds // self.saved_interval) * self.saved_interval
         
         # Use local time for filename without timezone conversion
-        interval_start_dt = datetime.fromtimestamp(interval_start_seconds, tz=None)
+        interval_start_dt = datetime.fromtimestamp(interval_start_seconds, tz=None) - timedelta(hours=7)
         
         if self.current_interval_start is None or interval_start_dt > self.current_interval_start:
             if self.current_csv_file:
@@ -240,7 +240,7 @@ class DataAcquisition:
             os.makedirs(folder_path, exist_ok=True)
             
             # Use local time for filename
-            filename = f"daq_data_{(self.current_interval_start - timedelta(hours=7)).strftime('%Y%m%d_%H%M%S')}.csv"
+            filename = f"daq_data_{(self.current_interval_start).strftime('%Y%m%d_%H%M%S')}.csv"
             filepath = os.path.join(folder_path, filename)
             
             self.current_csv_file = open(filepath, 'a', newline='', encoding='utf-8')
