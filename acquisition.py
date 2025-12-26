@@ -192,7 +192,7 @@ class DataAcquisition:
         if self.mqtt_connected:
             try:
                 # Use original timestamp with millisecond precision
-                timestamp_dt_adjusted = timestamp_dt
+                timestamp_dt_adjusted = timestamp_dt - timedelta(hours=7)
                 value_ts_millis = int(timestamp_dt_adjusted.timestamp() * 1000)
                 
                 values_dict = {"timestamp": timestamp_str}
