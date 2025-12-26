@@ -883,6 +883,7 @@ class FFT:
                 n = len(detrended_signal)
                 fft_result = np.fft.fft(detrended_signal)
                 freq = np.fft.fftfreq(n, d=1 / sampling_rate)[: n // 2]
+                freq_no_dc = freq[1:]
                 
                 amplitudes = np.abs(fft_result)[: n // 2] / n
                 
