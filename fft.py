@@ -12,6 +12,7 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import pandas as pd
 from scipy.interpolate import UnivariateSpline
+from scipy.signal import welch, find_peaks
 
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 
@@ -50,6 +51,15 @@ class FFT:
         
         # Tracks segment filenames created during the most recent call to process_new_segments
         self.segments_created_in_last_run = []
+
+        # PSD parameters
+        self.min_freq = 0.1                 # Ignore very low freq
+        self.welch_nperseg = 2000           # Smaller -> smoother PSD
+        self.welch_overlap = 0.75           # High overlap for smoothing
+        self.snr_band_hz = 1.5              # Hz half band for noise estimation
+        self.smooth_psd_window = 1          # Moving-average smoothing over PSD
+        
+        print(f"🚀 FFT/PSD System initialized. Output: {self.output_dir}")
     
     def _atomic_write_json(self, target_path, data):
         """Safely write JSON to disk without truncating the original on failure.
@@ -705,6 +715,93 @@ class FFT:
             print(f"   ⚠️ Error checking timestamp existence: {e}")
             return False
 
+    def _smooth_psd(self, Pxx, window=1):
+        if window <= 1:
+            return Pxx
+        kernel = np.ones(window) / window
+        return np.convolve(Pxx, kernel, mode="same")
+
+    def _compute_snr(self, f, Pxx, idx, band_hz=1.5):
+        f0 = f[idx]
+        mask = (f >= f0 - band_hz) & (f <= f0 + band_hz)
+        if np.sum(mask) < 5:
+            return np.nan
+        noise_floor = np.median(Pxx[mask])
+        if noise_floor <= 0:
+            return np.nan
+        return 10 * np.log10(Pxx[idx] / noise_floor)
+
+    def _save_psd_plot(self, column_name, f, Pxx, chosen_freq, chosen_amp, filename, min_freq, max_freq):
+        try:
+            plots_dir = os.path.join(self.output_dir, "plots")
+            os.makedirs(plots_dir, exist_ok=True)
+            
+            timestamp_str = filename.replace('.csv', '')
+            out_name = f"psd_{column_name}_{timestamp_str}.png"
+            filepath = os.path.join(plots_dir, out_name)
+
+            plt.figure(figsize=(10, 5))
+            plt.semilogy(f, Pxx, label="PSD")
+            plt.axvline(chosen_freq, color="g", lw=2, label=f"Chosen: {chosen_freq:.2f} Hz")
+            plt.xlabel('Frequency (Hz)')
+            plt.ylabel('Power/Hz')
+            plt.title(f'PSD (Welch): {column_name} — {timestamp_str}')
+            plt.grid(True, ls=":", alpha=0.4)
+            plt.legend()
+            plt.xlim(min_freq, max_freq)
+            plt.tight_layout()
+            plt.savefig(filepath, dpi=150, bbox_inches='tight')
+            plt.close()
+            print(f"   📊 Saved PSD plot: {out_name}")
+        except Exception as e:
+            print(f"   ⚠️ Failed to save PSD plot for {column_name}: {e}")
+
+    def _compute_psd(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, save_plots=True):
+        """Compute PSD analysis using Welch method."""
+        try:
+            sig = column_data.to_numpy(dtype=float)
+            sig = sig - np.nanmean(sig)
+
+            nperseg = min(self.welch_nperseg, len(sig))
+            noverlap = int(nperseg * self.welch_overlap)
+            f, Pxx = welch(sig, fs=sampling_rate, nperseg=nperseg, noverlap=noverlap,
+                           window="hann", scaling="density")
+            Pxx = self._smooth_psd(Pxx, window=self.smooth_psd_window)
+
+            valid = (f >= min_freq) & (f <= max_freq)
+            if np.any(valid):
+                f_valid = f[valid]
+                Pxx_valid = Pxx[valid]
+
+                prominence = np.median(Pxx_valid) * 0.3
+                height = np.max(Pxx_valid) * 0.02
+                pidx, _ = find_peaks(Pxx_valid, prominence=prominence, height=height)
+                
+                if len(pidx) > 0:
+                    peaks = []
+                    for i in pidx:
+                        snr_db = self._compute_snr(f_valid, Pxx_valid, i, self.snr_band_hz)
+                        if not np.isnan(snr_db):
+                            peaks.append((f_valid[i], Pxx_valid[i], snr_db))
+
+                    if peaks:
+                        # Choose 3rd peak by ascending frequency; if <3, choose last available
+                        peaks_by_freq = sorted(peaks, key=lambda x: x[0])
+                        chosen = peaks_by_freq[2] if len(peaks_by_freq) >= 3 else peaks_by_freq[-1]
+                        
+                        chosen_freq = float(chosen[0])
+                        chosen_amp = float(chosen[1])
+                        
+                        if save_plots:
+                            self._save_psd_plot(column_name, f_valid, Pxx_valid, chosen_freq, chosen_amp, filename, min_freq, max_freq)
+                        
+                        return chosen_freq, chosen_amp
+            
+            return 0.0, 0.0
+        except Exception as e:
+            print(f"   ⚠️ PSD computation failed for {column_name}: {e}")
+            return 0.0, 0.0
+
     def _append_segment_results_to_csv(self, segment_freq_data, segment_amp_data, timestamp, output_f, output_a):
         """Append a single segment's FFT results to the output CSV files immediately."""
         try:
@@ -775,6 +872,7 @@ class FFT:
         output_f="output_f.csv",
         save_plots=True,
         reprocess_all=False,
+        attention_list=None,
     ):
         """
         Compute FFT analysis on segment files.
@@ -788,6 +886,7 @@ class FFT:
             output_f (str): Output CSV file path for frequencies (default: "output_f.csv")
             save_plots (bool): Whether to save plots to plots folder (default: True)
             reprocess_all (bool): Whether to reprocess all data in segment folder (default: False)
+            attention_list (list): List of column patterns that should use PSD instead of FFT.
         """
         if not os.path.exists(self.segment_dir):
             print("No segment directory found. Run process_new_segments() first.")
@@ -878,19 +977,6 @@ class FFT:
                     print(f"   ⛔ Skipping column '{column}' (no valid numeric data).")
                     continue
                 
-                signal = numeric_signal.values
-                detrended_signal = signal - np.mean(signal)
-                
-                n = len(detrended_signal)
-                fft_result = np.fft.fft(detrended_signal)
-                freq = np.fft.fftfreq(n, d=1 / sampling_rate)[: n // 2]
-                freq_no_dc = freq[1:]
-                
-                amplitudes = np.abs(fft_result)[: n // 2] / n
-                
-                # Skip DC component (0 Hz) for all columns
-                amplitudes_no_dc = amplitudes[1:]  # Skip DC component
-                
                 # Determine frequency range for this column
                 c_freq_min = freq_min
                 c_freq_max = freq_max
@@ -906,29 +992,116 @@ class FFT:
                             except (ValueError, TypeError, IndexError) as e:
                                 print(f"   ⚠️ Invalid range for pattern '{pattern}': {e}. Using defaults.")
                             break
+
+                # Determine if we should use PSD or FFT based on attention_list
+                use_psd = False
+                if attention_list:
+                    for p in attention_list:
+                        if p.lower() in column.lower():
+                            use_psd = True
+                            print(f"   🎯 Pattern match '{p}' in attention_list for {column}: using PSD")
+                            break
+
+                if use_psd:
+                    # Use PSD
+                    max_frequency, max_amplitude = self._compute_psd(
+                        sampling_rate, numeric_signal, 
+                        c_freq_min if c_freq_min is not None else 0.1, 
+                        c_freq_max if c_freq_max is not None else sampling_rate/2,
+                        filename, column, save_plots
+                    )
+                else:
+                    # Use FFT (Existing Logic)
+                    signal = numeric_signal.values
+                    detrended_signal = signal - np.mean(signal)
+                    
+                    n = len(detrended_signal)
+                    fft_result = np.fft.fft(detrended_signal)
+                    freq = np.fft.fftfreq(n, d=1 / sampling_rate)[: n // 2]
+                    freq_no_dc = freq[1:]
+                    
+                    amplitudes = np.abs(fft_result)[: n // 2] / n
+                    
+                    # Skip DC component (0 Hz) for all columns
+                    amplitudes_no_dc = amplitudes[1:]  # Skip DC component
+                    
+                    # Filter frequencies and corresponding amplitudes if ranges are defined
+                    if c_freq_min is not None and c_freq_max is not None:
+                        mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
+                        filtered_freq = freq_no_dc[mask]
+                        filtered_amplitudes = amplitudes_no_dc[mask]
+                        print(f"   🔍 Mode filtering for {column}: {c_freq_min}-{c_freq_max} Hz, found {len(filtered_freq)} frequencies")
+                    else:
+                        # No filtering
+                        filtered_freq = freq_no_dc
+                        filtered_amplitudes = amplitudes_no_dc
+                        print(f"   🔍 No filtering for {column}: using full spectrum ({len(filtered_freq)} frequencies)")
+                    
+                    # Find the maximum amplitude and its corresponding frequency in the filtered range
+                    if len(filtered_amplitudes) > 0:
+                        max_amplitude_idx = np.argmax(filtered_amplitudes)
+                        max_frequency = filtered_freq[max_amplitude_idx]
+                        max_amplitude = filtered_amplitudes[max_amplitude_idx]
+                        print(f"   📍 Peak found for {column}: {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
+                    else:
+                        print(f"   ⚠️ No valid frequencies found for {column} in range {c_freq_min}-{c_freq_max} Hz")
+                        max_frequency = 0
+                        max_amplitude = 0
+                    
+                    # Create and save frequency vs amplitude plot if requested
+                    if save_plots:
+                        # Create plots directory if it doesn't exist (in output directory)
+                        plots_dir = os.path.join(self.output_dir, "plots")
+                        os.makedirs(plots_dir, exist_ok=True)
+                        
+                        # Create plot filename (remove .csv extension and clean up)
+                        plot_filename = (
+                            filename.replace(".csv", "").replace(" ", "_").replace(":", "-")
+                        )
+                        plot_path = os.path.join(
+                            plots_dir, f"freq_amp_{plot_filename}_{column}.png"
+                        )
+                        
+                        # Create frequency vs amplitude plot showing filtered range and peaks
+                        plt.figure(figsize=(12, 8))
+                        
+                        # Find overall segment peak (from entire spectrum)
+                        overall_peak_idx = np.argmax(amplitudes_no_dc)
+                        overall_peak_freq = freq_no_dc[overall_peak_idx]
+                        overall_peak_amp = amplitudes_no_dc[overall_peak_idx]
+                        
+                        # Plot complete frequency spectrum (visible gray background)
+                        plt.plot(freq_no_dc, amplitudes_no_dc, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
+                        
+                        # Highlight the frequency range for this mode
+                        if c_freq_min is not None and c_freq_max is not None:
+                            # Show filtered range prominently
+                            mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
+                            plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8, 
+                                    label=f"Mode Range ({c_freq_min}-{c_freq_max} Hz)")
+                            plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=30, alpha=0.8)
                             
-                # Filter frequencies and corresponding amplitudes if ranges are defined
-                if c_freq_min is not None and c_freq_max is not None:
-                    mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
-                    filtered_freq = freq_no_dc[mask]
-                    filtered_amplitudes = amplitudes_no_dc[mask]
-                    print(f"   🔍 Mode filtering for {column}: {c_freq_min}-{c_freq_max} Hz, found {len(filtered_freq)} frequencies")
-                else:
-                    # No filtering
-                    filtered_freq = freq_no_dc
-                    filtered_amplitudes = amplitudes_no_dc
-                    print(f"   🔍 No filtering for {column}: using full spectrum ({len(filtered_freq)} frequencies)")
-                
-                # Find the maximum amplitude and its corresponding frequency in the filtered range
-                if len(filtered_amplitudes) > 0:
-                    max_amplitude_idx = np.argmax(filtered_amplitudes)
-                    max_frequency = filtered_freq[max_amplitude_idx]
-                    max_amplitude = filtered_amplitudes[max_amplitude_idx]
-                    print(f"   📍 Peak found for {column}: {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
-                else:
-                    print(f"   ⚠️ No valid frequencies found for {column} in range {c_freq_min}-{c_freq_max} Hz")
-                    max_frequency = 0
-                    max_amplitude = 0
+                            # Add vertical lines to show the filter boundaries
+                            plt.axvline(x=c_freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {c_freq_min}-{c_freq_max} Hz')
+                            plt.axvline(x=c_freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
+                            
+                            # Highlight the peak within the filtered range
+                            plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5, 
+                                      label=f'Peak: {max_frequency:.3f} Hz, {max_amplitude:.6f}')
+                        else:
+                            # For non-filtered columns, just highlight the overall peak
+                            plt.scatter(overall_peak_freq, overall_peak_amp, c="red", s=100, zorder=5, 
+                                      label=f'Peak: {overall_peak_freq:.3f} Hz, {overall_peak_amp:.6f}')
+                        
+                        plt.xlabel("Frequency (Hz)")
+                        plt.ylabel("Amplitude")
+                        plt.title(f"FFT Analysis: {column} - {plot_filename}")
+                        plt.legend()
+                        plt.grid(True, alpha=0.3)
+                        plt.tight_layout()
+                        plt.savefig(plot_path, dpi=300, bbox_inches="tight")
+                        plt.close()
+                        print(f"   📊 Saved plot: {plot_path}")
                 
                 segment_freq_data[column + "_freq"] = max_frequency
                 segment_amp_data[column + "_amp"] = max_amplitude
@@ -1375,6 +1548,7 @@ if __name__ == "__main__":
                     output_f=output_f,
                     save_plots=control.get("save_plots", False),
                     reprocess_all=reprocess_all,
+                    attention_list=control.get("attention_list", []),
                 )
             else:
                 print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")

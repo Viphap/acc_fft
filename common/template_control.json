@@ -17,17 +17,35 @@
     },
     "mode": {
         "01": {
-            "min": 0.5,
-            "max": 1.0
+            "ai01": {
+                "min": 0.5,
+                "max": 1.0
+            },
+            "ai11": {
+                "min": 9.196,
+                "max": 10.164
+            }
         },
         "11": {
-            "min": 9.196,
-            "max": 10.164
+            "ai01": {
+                "min": 9.196,
+                "max": 10.164
+            },
+            "ai11": {
+                "min": 9.196,
+                "max": 10.164
+            }
         }
     },
-    "mode_to_process": [1],
+    "mode_to_process": [
+        1
+    ],
     "n_files": 90,
     "n_batches": 1,
-    "reprocess_all": true,
-    "save_plots": false
+    "reprocess_all": false,
+    "save_plots": false,
+    "attention_list": [
+        "ai1",
+        "ai2"
+    ]
 }
