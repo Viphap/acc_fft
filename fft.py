@@ -17,7 +17,7 @@ from scipy.signal import welch, find_peaks
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 
 class FFT:
-    def __init__(self, data_dir, n_files=90, n_batches=1):
+    def __init__(self, data_dir, n_files=15, n_batches=1):
         """
         Initialize FFT system for acquisition data.
         
@@ -320,16 +320,50 @@ class FFT:
         print()
     
     def _get_all_csv_files(self):
-        """Get all CSV files from the year/month/day/hour folder structure."""
-        pattern = os.path.join(self.data_dir, "*", "*", "*", "*", "*.csv")
-        files = glob.glob(pattern)
-        print(f"🔍 Searching for CSV files with pattern: {pattern}")
-        print(f"📁 Data directory: {self.data_dir}")
-        print(f"📄 Found {len(files)} CSV files")
-        if files:
-            print(f"   First file: {os.path.basename(files[0])}")
-            print(f"   Last file: {os.path.basename(files[-1])}")
-        return sorted(files)
+        """Get all CSV files from the year/month/day/hour folder structure efficiently."""
+        print(f"🔍 Searching for CSV files in: {self.data_dir}")
+        all_files = []
+        if not os.path.exists(self.data_dir):
+            return []
+            
+        # Determine starting year from tracking to optimize search
+        start_year = None
+        if self.latest_raw_csv_processed:
+            # daq_data_YYYYMMDD_HHMMSS.csv
+            match = re.search(r'daq_data_(\d{4})', self.latest_raw_csv_processed)
+            if match:
+                start_year = int(match.group(1))
+                print(f"   (Optimizing search to start from year {start_year})")
+
+        # Use os.scandir for better performance on large directories
+        try:
+            # Sort years to process them in order
+            years = sorted([d for d in os.scandir(self.data_dir) if d.is_dir() and d.name.isdigit()], key=lambda x: x.name)
+            for year_entry in years:
+                if start_year and int(year_entry.name) < start_year:
+                    continue
+                
+                months = sorted([d for d in os.scandir(year_entry.path) if d.is_dir() and d.name.isdigit()], key=lambda x: x.name)
+                for month_entry in months:
+                    days = sorted([d for d in os.scandir(month_entry.path) if d.is_dir() and d.name.isdigit()], key=lambda x: x.name)
+                    for day_entry in days:
+                        hours = sorted([d for d in os.scandir(day_entry.path) if d.is_dir() and d.name.isdigit()], key=lambda x: x.name)
+                        for hour_entry in hours:
+                            for file_entry in os.scandir(hour_entry.path):
+                                if file_entry.is_file() and file_entry.name.endswith(".csv") and file_entry.name.startswith("daq_data_"):
+                                    all_files.append(file_entry.path)
+        except Exception as e:
+            print(f"❌ Error during efficient file search: {e}")
+            # Fallback to glob if scandir fails
+            pattern = os.path.join(self.data_dir, "*", "*", "*", "*", "*.csv")
+            all_files = glob.glob(pattern)
+
+        print(f"📄 Found {len(all_files)} CSV files")
+        if all_files:
+            all_files.sort()
+            print(f"   First file: {os.path.basename(all_files[0])}")
+            print(f"   Last file: {os.path.basename(all_files[-1])}")
+        return all_files
     
     def _get_new_csv_files(self):
         """Get only new CSV files that haven't been processed yet."""
@@ -341,13 +375,21 @@ class FFT:
         # Prefer fast cutoff by latest processed segment from tracking.txt
         if self.latest_segment_processed:
             try:
+                # Segment name format: YYYY-MM-DD_HH-MM-SS.csv
                 cutoff_dt = datetime.strptime(self.latest_segment_processed.replace('.csv', ''), "%Y-%m-%d_%H-%M-%S")
                 print(f"Using segment tracking cutoff (tracking.txt): {self.latest_segment_processed} -> {cutoff_dt}")
+                
+                # Use binary search to find the cutoff if all_files is very large
+                # For now, a linear scan after optimization is okay, but let's be smart
                 filtered = []
-                for f in all_files:
+                for f in reversed(all_files):
                     ts = self._extract_timestamp_from_filename(f)
                     if ts and ts > cutoff_dt:
                         filtered.append(f)
+                    else:
+                        break # Since all_files is sorted
+                filtered.reverse()
+                
                 print(f"Found {len(filtered)} new CSV files after segment cutoff")
                 if filtered:
                     return filtered
@@ -445,9 +487,9 @@ class FFT:
         if not start_timestamp:
             return None
         
-        # Calculate the predicted end timestamp (n_files * 10 seconds later)
-        # Each file represents 10 seconds of data
-        predicted_end_timestamp = start_timestamp + timedelta(seconds=n_files * 10)
+        # Calculate the predicted end timestamp 
+        # User expect 15 files per 15 min -> 1 minute per file (60 seconds)
+        predicted_end_timestamp = start_timestamp + timedelta(seconds=n_files * 60)
         
         # Format as filename
         predicted_end_filename = f"daq_data_{predicted_end_timestamp.strftime('%Y%m%d_%H%M%S')}.csv"
@@ -805,10 +847,7 @@ class FFT:
     def _append_segment_results_to_csv(self, segment_freq_data, segment_amp_data, timestamp, output_f, output_a):
         """Append a single segment's FFT results to the output CSV files immediately."""
         try:
-            # Check if this timestamp already exists to prevent duplicates
-            if self._check_timestamp_exists(timestamp, output_f, output_a):
-                print(f"   ⚠️ Timestamp {timestamp.strftime('%Y-%m-%d %H:%M:%S')} already exists in output files, skipping to prevent duplicates")
-                return False
+            # Proceed regardless of whether timestamp exists, existing deduplication (keep='last') will handle updates
             
             # Append frequency data
             if segment_freq_data:
@@ -1168,9 +1207,11 @@ class FFT:
             
             # Immediately append this segment's results to the output CSVs
             if segment_freq_data or segment_amp_data:
-                data_added = self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
-                if not data_added:
-                    print(f"   ⚠️ Skipped adding data for {filename} (timestamp already exists)")
+                data_appended = self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
+                if data_appended:
+                    print(f"   ✅ Data for {filename} handled successfully (new or updated)")
+                else:
+                    print(f"   ❌ Failed to handle data for {filename}")
             else:
                 print(f"   ⚠️ No valid data to append for {filename}")
         
