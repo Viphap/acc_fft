@@ -2368,7 +2368,7 @@ class Process:
         except Exception as e:
             print(f"   ⚠️ Failed to save plot for {column_name}: {e}")
 
-    def process_only_mode(self, control, modes_to_process):
+    def process_only_mode(self, control, modes_to_process, batch_number=None):
         """
         Process-only mode: Process existing files in local raw directory without any remote operations.
         This mode works ONLY with files already downloaded locally and does not make any FTP connections.
@@ -2503,7 +2503,7 @@ class Process:
                                 reprocess_all=True,
                                 control=control,
                                 mode_code=mode_code,
-                                batch_number=batch_count if 'batch_count' in locals() else None,
+                                batch_number=batch_number,
                                 specific_segment=segment_file
                             )
                 else:
@@ -2540,7 +2540,7 @@ class Process:
                         reprocess_all=reprocess_all,
                         control=control,
                         mode_code=mode_code,
-                        batch_number=None
+                        batch_number=batch_number
                     )
 
             print(f"✅ Process-only mode completed successfully")
@@ -2594,15 +2594,23 @@ if __name__ == "__main__":
     n_batches = control.get("n_batches", 1)
 
     if n_batches > 0:
-        # Batch mode: process once
+        # Batch mode: process n_batches times
         print(f"📦 Batch mode: Processing {n_batches} batch(es)")
-        result = process.process_only_mode(control, modes_to_process)
-        if result is False:
-            print("❌ Data stream appears to have stopped. Exiting process.")
-        elif result == "no_data":
-            print("ℹ️ No new data to process")
-        elif result is True:
-            print("✅ Process completed successfully")
+        batch_count = 0
+        while batch_count < n_batches:
+            print(f"\n=== Batch {batch_count + 1} of {n_batches} ===")
+            result = process.process_only_mode(control, modes_to_process, batch_number=batch_count)
+            
+            if result is False:
+                print("❌ Data stream appears to have stopped. Exiting process.")
+                break
+            elif result == "no_data":
+                print("ℹ️ No more data to process")
+                break
+            elif result is True:
+                print(f"✅ Batch {batch_count + 1} completed successfully")
+                batch_count += 1
+
     else:
         # Infinite mode: keep processing until interrupted or no more data
         print(f"🔄 Infinite mode: Continuous processing until interrupted")
@@ -2612,7 +2620,7 @@ if __name__ == "__main__":
             print(f"\n=== Process Batch {batch_count + 1} ===")
 
             try:
-                result = process.process_only_mode(control, modes_to_process)
+                result = process.process_only_mode(control, modes_to_process, batch_number=batch_count)
                 if result is False:
                     print("❌ Data stream appears to have stopped. Exiting process.")
                     break
