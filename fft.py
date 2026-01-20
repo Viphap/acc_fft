@@ -12,7 +12,7 @@ import numpy as np
 import paho.mqtt.client as mqtt
 import pandas as pd
 from scipy.interpolate import UnivariateSpline
-from scipy.signal import welch, find_peaks
+from scipy.signal import welch, find_peaks, butter, filtfilt, detrend
 
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 
@@ -773,71 +773,136 @@ class FFT:
             return np.nan
         return 10 * np.log10(Pxx[idx] / noise_floor)
 
-    def _save_psd_plot(self, column_name, f, Pxx, chosen_freq, chosen_amp, filename, min_freq, max_freq):
+
+    def _save_psd_plot(self, column_name, f, Pxx, chosen_peak, peaks, filename, min_freq, max_freq, vsi_rms):
+        """Save an enhanced PSD plot with candidates and target mode."""
         try:
             plots_dir = os.path.join(self.output_dir, "plots")
             os.makedirs(plots_dir, exist_ok=True)
             
-            timestamp_str = filename.replace('.csv', '')
+            timestamp_str = filename.replace('.csv', '').replace(' ', '_').replace(':', '-')
             out_name = f"psd_{column_name}_{timestamp_str}.png"
             filepath = os.path.join(plots_dir, out_name)
 
             plt.figure(figsize=(10, 5))
-            plt.semilogy(f, Pxx, label="PSD")
-            plt.axvline(chosen_freq, color="g", lw=2, label=f"Chosen: {chosen_freq:.2f} Hz")
-            plt.xlabel('Frequency (Hz)')
-            plt.ylabel('Power/Hz')
-            plt.title(f'PSD (Welch): {column_name} — {timestamp_str}')
-            plt.grid(True, ls=":", alpha=0.4)
+            plt.semilogy(f, Pxx, label="PSD (Welch)", color='black', alpha=0.7)
+            
+            if peaks:
+                pf = [p[0] for p in peaks]
+                pa = [p[1] for p in peaks]
+                plt.scatter(pf, pa, marker='x', color='orange', label='Candidates', alpha=0.8)
+            
+            if chosen_peak:
+                plt.scatter(chosen_peak[0], chosen_peak[1], color='red', s=100, edgecolors='black', label='Target Mode', zorder=5)
+                plt.annotate(f"{chosen_peak[0]:.3f}Hz", (chosen_peak[0], chosen_peak[1]), 
+                             textcoords="offset points", xytext=(0,10), ha='center', fontweight='bold',
+                             bbox=dict(boxstyle='round,pad=0.3', fc='yellow', alpha=0.5))
+            
+            plt.title(f"PSD Analysis: {column_name}\nVSI: {vsi_rms:.3f} mm/s | Time: {timestamp_str}")
+            plt.xlabel("Frequency (Hz)")
+            plt.ylabel("PSD (m/s2)^2/Hz")
+            plt.grid(True, which='both', alpha=0.3)
             plt.legend()
             plt.xlim(min_freq, max_freq)
             plt.tight_layout()
             plt.savefig(filepath, dpi=150, bbox_inches='tight')
             plt.close()
-            print(f"   📊 Saved PSD plot: {out_name}")
         except Exception as e:
             print(f"   ⚠️ Failed to save PSD plot for {column_name}: {e}")
 
     def _compute_psd(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, save_plots=True):
         """Compute PSD analysis using Welch method."""
         try:
-            sig = column_data.to_numpy(dtype=float)
-            sig = sig - np.nanmean(sig)
+            sig_raw = column_data.to_numpy(dtype=float)
+            
+            # --- BƯỚC 1: PRE-PROCESSING (Detrend & Bandpass) ---
+            lowcut = 0.2
+            highcut = 20.0
+            sig_detrended = detrend(sig_raw)
+            nyq = 0.5 * sampling_rate
+            
+            # Ensure filtering frequencies are valid
+            actual_lowcut = max(0.01, lowcut)
+            actual_highcut = min(highcut, nyq * 0.95)
+            
+            # Filter if possible
+            if len(sig_detrended) > 31: # Minimum length for filtfilt with butter(4)
+                b, a = butter(4, [actual_lowcut/nyq, actual_highcut/nyq], btype='band')
+                sig_clean = filtfilt(b, a, sig_detrended)
+            else:
+                sig_clean = sig_detrended
 
-            nperseg = min(self.welch_nperseg, len(sig))
-            noverlap = int(nperseg * self.welch_overlap)
-            f, Pxx = welch(sig, fs=sampling_rate, nperseg=nperseg, noverlap=noverlap,
+            # --- BƯỚC 2: TÍNH VSI (Vibration Severity Index - RMS Velocity) ---
+            n = len(sig_clean)
+            freqs_fft = np.fft.rfftfreq(n, d=1/sampling_rate)
+            fft_vals = np.fft.rfft(sig_clean)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                vel_fft = fft_vals / (2j * np.pi * freqs_fft)
+            vel_fft[0] = 0
+            vel_sig = np.fft.irfft(vel_fft, n=n) * 1000 # To mm/s
+            vsi_rms = np.sqrt(np.mean(vel_sig**2))
+
+            # --- BƯỚC 3: PSD via Welch ---
+            # 20s segments for high resolution
+            nperseg = min(int(sampling_rate * 20), len(sig_clean))
+            f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
                            window="hann", scaling="density")
-            Pxx = self._smooth_psd(Pxx, window=self.smooth_psd_window)
 
-            valid = (f >= min_freq) & (f <= max_freq)
-            if np.any(valid):
-                f_valid = f[valid]
-                Pxx_valid = Pxx[valid]
+            # Use min_freq from argument and fixed highcut for PSD analysis range
+            valid = (f >= min_freq) & (f <= actual_highcut)
+            f_v = f[valid]
+            Pxx_v = Pxx[valid]
 
-                prominence = np.median(Pxx_valid) * 0.3
-                height = np.max(Pxx_valid) * 0.02
-                pidx, _ = find_peaks(Pxx_valid, prominence=prominence, height=height)
+            if len(f_v) == 0:
+                return 0.0, 0.0
+
+            # --- BƯỚC 4: Peak Detection ---
+            noise_floor = np.median(Pxx_v)
+            pidx, _ = find_peaks(
+                Pxx_v,
+                prominence=noise_floor * 0.5, 
+                height=np.max(Pxx_v) * 0.01
+            )
+
+            # --- BƯỚC 5: Compute SNR & Filter Peaks ---
+            snr_threshold_db = 5.0 # default threshold
+            peaks = []
+            for i in pidx:
+                current_f = f_v[i]
+                mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
+                local_noise = np.median(Pxx_v[mask_noise])
+                if local_noise > 0:
+                    snr_db = 10 * np.log10(Pxx_v[i] / local_noise)
+                    if snr_db >= snr_threshold_db:
+                        peaks.append((current_f, Pxx_v[i], snr_db))
+
+            # --- BƯỚC 6: Selection Logic ---
+            chosen_peak = None
+            peaks.sort(key=lambda x: x[0])  # Sort by frequency
+
+            if peaks:
+                # 1. HL_var3 and SK5
+                if any(k in column_name for k in ['HL_var3', 'SK5']):
+                    chosen_peak = peaks[0] 
+                # 2. TT (Tower)
+                elif any(k in column_name for k in ['TT']): 
+                    chosen_peak = peaks[0]
+                # 3. Main Girder / SC
+                else:
+                    if len(peaks) >= 3:
+                        chosen_peak = peaks[2] # Mode 3
+                    else:
+                        chosen_peak = peaks[0]
+            
+            if chosen_peak:
+                chosen_freq = float(chosen_peak[0])
+                chosen_amp = float(chosen_peak[1])
                 
-                if len(pidx) > 0:
-                    peaks = []
-                    for i in pidx:
-                        snr_db = self._compute_snr(f_valid, Pxx_valid, i, self.snr_band_hz)
-                        if not np.isnan(snr_db):
-                            peaks.append((f_valid[i], Pxx_valid[i], snr_db))
-
-                    if peaks:
-                        # Choose 3rd peak by ascending frequency; if <3, choose last available
-                        peaks_by_freq = sorted(peaks, key=lambda x: x[0])
-                        chosen = peaks_by_freq[2] if len(peaks_by_freq) >= 3 else peaks_by_freq[-1]
-                        
-                        chosen_freq = float(chosen[0])
-                        chosen_amp = float(chosen[1])
-                        
-                        if save_plots:
-                            self._save_psd_plot(column_name, f_valid, Pxx_valid, chosen_freq, chosen_amp, filename, min_freq, max_freq)
-                        
-                        return chosen_freq, chosen_amp
+                if save_plots:
+                    self._save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, min_freq, actual_highcut, vsi_rms)
+                
+                print(f"   🎯 PSD Peak for {column_name}: {chosen_freq:.3f} Hz (VSI: {vsi_rms:.3f} mm/s)")
+                return chosen_freq, chosen_amp
             
             return 0.0, 0.0
         except Exception as e:
@@ -1589,7 +1654,7 @@ if __name__ == "__main__":
                     output_f=output_f,
                     save_plots=control.get("save_plots", False),
                     reprocess_all=reprocess_all,
-                    attention_list=control.get("attention_list", []),
+                    attention_list=control.get("mode_attention", []),
                 )
             else:
                 print(f"\n=== No new segments — skipping FFT for mode {mode_code}, proceeding to publish ===")
