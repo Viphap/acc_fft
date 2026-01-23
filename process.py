@@ -1728,13 +1728,16 @@ class Process:
                     print("All segment files have already been processed")
                     return None, []
 
-        # Initialize a dictionary to store the results
-        psd_results = {}
+        # Pre-calculate attention patterns for efficiency
+        attention_patterns = [str(p).lower() for p in control.get("mode_attention", [])] if control else []
         file_reports = []
 
         # Process each CSV file
         for filename in files_to_process:
             file_path = os.path.join(segment_dir, filename)
+            
+            # Dictionary to store results for this specific file
+            current_file_results = {}
 
             try:
                 data = pd.read_csv(file_path, engine="python", on_bad_lines='skip')
@@ -1782,13 +1785,16 @@ class Process:
             else:
                 output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
 
+            print(f"🔄 Processing segment {filename} -> Output: {output_timestamp}")
+
             # Process each column
             for column_name in data.columns:
                 if column_name == timestamp_col:
                     continue
 
                 column_data = data[column_name].dropna()
-                attention_patterns = [str(p).lower() for p in control.get("mode_attention", [])] if control else []
+                
+                # Check if this column requires attention (PSD) processing
                 is_attention = any(p in column_name.lower() for p in attention_patterns)
 
                 numeric_signal = pd.to_numeric(column_data, errors="coerce").dropna()
@@ -1799,7 +1805,7 @@ class Process:
                 chosen_amp = 0.0
 
                 if is_attention:
-                    # Apply Strategy from psd_acc.txt
+                    # STRICTLY apply PSD Strategy for attention columns
                     try:
                         sig_raw = numeric_signal.to_numpy(dtype=float)
                         
@@ -1869,7 +1875,7 @@ class Process:
                         print(f"   ⚠️ PSD failed for {column_name}: {e}")
 
                 else:
-                    # FFT Fallback for non-attention columns
+                    # STRICTLY apply FFT for non-attention columns (Standard FFT)
                     try:
                         sig_fft = numeric_signal.to_numpy(dtype=float)
                         sig_fft = sig_fft - np.nanmean(sig_fft)
@@ -1891,13 +1897,13 @@ class Process:
                     except Exception as e:
                         print(f"   ⚠️ FFT failed for {column_name}: {e}")
 
-                if column_name not in psd_results:
-                    psd_results[column_name] = {'frequency': {}, 'amplitude': {}}
-                psd_results[column_name]['frequency'][output_timestamp] = chosen_freq
-                psd_results[column_name]['amplitude'][output_timestamp] = chosen_amp
+                if column_name not in current_file_results:
+                    current_file_results[column_name] = {'frequency': {}, 'amplitude': {}}
+                current_file_results[column_name]['frequency'][output_timestamp] = chosen_freq
+                current_file_results[column_name]['amplitude'][output_timestamp] = chosen_amp
 
             # Build report for system compatibility
-            success_cols = [c for c in psd_results if output_timestamp in psd_results[c]['frequency']]
+            success_cols = [c for c in current_file_results if output_timestamp in current_file_results[c]['frequency']]
             file_reports.append({
                 'segment_file': filename,
                 'timestamp': output_timestamp,
@@ -1905,24 +1911,24 @@ class Process:
                 'failed_columns': [c for c in data.columns if c != timestamp_col and c not in success_cols],
             })
 
-        # Save results and MQTT publish
-        if psd_results:
-            freq_df = pd.DataFrame()
-            amp_df = pd.DataFrame()
-            for col, res in psd_results.items():
-                freq_df = pd.concat([freq_df, pd.Series(res['frequency'], name=f"{col}_freq")], axis=1)
-                amp_df = pd.concat([amp_df, pd.Series(res['amplitude'], name=f"{col}_amp")], axis=1)
+            # Save results IMMEDIATELY for this file
+            if current_file_results:
+                freq_df = pd.DataFrame()
+                amp_df = pd.DataFrame()
+                for col, res in current_file_results.items():
+                    freq_df = pd.concat([freq_df, pd.Series(res['frequency'], name=f"{col}_freq")], axis=1)
+                    amp_df = pd.concat([amp_df, pd.Series(res['amplitude'], name=f"{col}_amp")], axis=1)
 
-            self.merge_output_files_properly(freq_df, output_f, "frequency")
-            self.merge_output_files_properly(amp_df, output_a, "amplitude")
+                print(f"💾 Saving intermediate results for {filename}...")
+                self.merge_output_files_properly(freq_df, output_f, "frequency")
+                self.merge_output_files_properly(amp_df, output_a, "amplitude")
 
-            if control and mode_code:
-                mqtt_data = self.get_unpublished_data_for_mqtt(output_f, output_a, control, mode_code)
-                if mqtt_data:
-                    self.publish_to_mqtt(mqtt_data, control, mode_code)
+                if control and mode_code:
+                    mqtt_data = self.get_unpublished_data_for_mqtt(output_f, output_a, control, mode_code)
+                    if mqtt_data:
+                        self.publish_to_mqtt(mqtt_data, control, mode_code)
 
-            return data, file_reports
-        return None, file_reports
+        return data if 'data' in locals() else None, file_reports
 
     def save_psd_plot(self, column_name, f, Pxx, chosen_peak, peaks,
                       filename, min_freq, max_freq, vsi_rms, mode_code=None, batch_number=None):
