@@ -11,3 +11,4 @@ download_tracking.txt
 process_tracking.txt
 raw/
 __pycache__
+test/

@@ -5,7 +5,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from scipy.signal import welch, find_peaks, detrend, butter, filtfilt
+from scipy.signal import welch, find_peaks, detrend, butter, filtfilt, peak_widths
 from scipy.stats import linregress
 
 try:
@@ -92,6 +92,137 @@ class Process:
         if noise_floor <= 0:
             return np.nan
         return 10 * np.log10(Pxx[idx] / noise_floor)
+    
+    def calculate_peak_prominence_db(self, Pxx, peak_idx):
+        """
+        Tính prominence thực sự của peak (so với hai bên peak) và chuyển sang dB.
+        
+        Args:
+            Pxx: Mảng PSD values
+            peak_idx: Index của peak trong Pxx
+            
+        Returns:
+            float: Prominence trong dB, hoặc None nếu không tính được
+        """
+        if peak_idx < 0 or peak_idx >= len(Pxx):
+            return None
+        
+        peak_height = Pxx[peak_idx]
+        
+        # Tìm minimum ở bên trái peak
+        left_min = np.min(Pxx[:peak_idx]) if peak_idx > 0 else peak_height
+        
+        # Tìm minimum ở bên phải peak
+        right_min = np.min(Pxx[peak_idx+1:]) if peak_idx < len(Pxx) - 1 else peak_height
+        
+        # Prominence là độ cao của peak so với minimum của hai bên
+        base_level = max(left_min, right_min)
+        
+        if base_level <= 0:
+            return None
+        
+        prominence_linear = peak_height / base_level
+        prominence_db = 10 * np.log10(prominence_linear)
+        
+        return prominence_db
+    
+    def calculate_fwhm(self, Pxx, peak_idx, freqs):
+        """
+        Tính Full Width at Half Maximum (FWHM) của peak.
+        Sử dụng scipy.signal.peak_widths nếu có thể, nếu không thì tự tính.
+        
+        Args:
+            Pxx: Mảng PSD values
+            peak_idx: Index của peak trong Pxx
+            freqs: Mảng frequency values
+            
+        Returns:
+            float: FWHM trong Hz, hoặc None nếu không tính được
+        """
+        if peak_idx < 0 or peak_idx >= len(Pxx):
+            return None
+        
+        try:
+            # Thử sử dụng scipy.signal.peak_widths (chính xác hơn)
+            widths, width_heights, left_ips, right_ips = peak_widths(
+                Pxx, [peak_idx], rel_height=0.5
+            )
+            
+            if len(widths) > 0 and widths[0] > 0:
+                # Chuyển đổi từ bins sang Hz
+                if len(freqs) > 1:
+                    freq_resolution = freqs[1] - freqs[0]
+                    fwhm_hz = widths[0] * freq_resolution
+                    return fwhm_hz
+        except Exception:
+            pass
+        
+        # Fallback: Tính thủ công
+        peak_height = Pxx[peak_idx]
+        half_max = peak_height / 2.0
+        
+        # Tìm điểm half-max ở bên trái
+        left_idx = peak_idx
+        while left_idx > 0 and Pxx[left_idx] > half_max:
+            left_idx -= 1
+        
+        # Tìm điểm half-max ở bên phải
+        right_idx = peak_idx
+        while right_idx < len(Pxx) - 1 and Pxx[right_idx] > half_max:
+            right_idx += 1
+        
+        if left_idx >= right_idx or left_idx < 0 or right_idx >= len(freqs):
+            return None
+        
+        # Interpolate để tìm chính xác vị trí half-max
+        left_freq = freqs[left_idx]
+        right_freq = freqs[right_idx]
+        
+        # Interpolate left side nếu cần
+        if left_idx < peak_idx and left_idx + 1 < len(Pxx):
+            if Pxx[left_idx] < half_max < Pxx[left_idx + 1]:
+                frac = (half_max - Pxx[left_idx]) / (Pxx[left_idx + 1] - Pxx[left_idx] + 1e-10)
+                left_freq = freqs[left_idx] + frac * (freqs[left_idx + 1] - freqs[left_idx])
+        
+        # Interpolate right side nếu cần
+        if right_idx > peak_idx and right_idx > 0:
+            if Pxx[right_idx] < half_max < Pxx[right_idx - 1]:
+                frac = (half_max - Pxx[right_idx]) / (Pxx[right_idx - 1] - Pxx[right_idx] + 1e-10)
+                right_freq = freqs[right_idx] - frac * (freqs[right_idx] - freqs[right_idx - 1])
+        
+        fwhm = right_freq - left_freq
+        return fwhm if fwhm > 0 else None
+    
+    def calculate_vsi_corrected(self, sig_clean, sampling_rate, vsi_min_freq=0.1):
+        """
+        Tính VSI đúng cách: không tích phân dưới vsi_min_freq (mặc định 0.1 Hz)
+        
+        Args:
+            sig_clean: Signal đã được filter (ACC)
+            sampling_rate: Tần số lấy mẫu
+            vsi_min_freq: Tần số cắt thấp cho tích phân VSI (mặc định: 0.1 Hz)
+            
+        Returns:
+            float: VSI RMS (mm/s)
+        """
+        n = len(sig_clean)
+        freqs_fft = np.fft.rfftfreq(n, d=1/sampling_rate)
+        fft_vals = np.fft.rfft(sig_clean)
+        
+        # Tích phân trong frequency domain: VEL = ACC / (2j*pi*f)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            vel_fft = fft_vals / (2j * np.pi * freqs_fft)
+        
+        # Loại bỏ DC và frequencies dưới vsi_min_freq
+        vel_fft[0] = 0  # DC
+        mask = freqs_fft >= vsi_min_freq
+        vel_fft[~mask] = 0
+        
+        # Chuyển về time domain
+        vel_sig = np.fft.irfft(vel_fft, n=n) * 1000  # Convert to mm/s
+        vsi_rms = np.sqrt(np.mean(vel_sig**2))
+        
+        return vsi_rms
 
     def extract_timestamp_for_sorting(self, filename):
         """
@@ -1817,53 +1948,118 @@ class Process:
                         else:
                             sig_clean = sig_detrended
 
-                        # --- BƯỚC 2: TÍNH VSI ---
-                        n = len(sig_clean)
-                        freqs_fft = np.fft.rfftfreq(n, d=1/sampling_rate)
-                        fft_vals = np.fft.rfft(sig_clean)
-                        with np.errstate(divide='ignore', invalid='ignore'):
-                            vel_fft = fft_vals / (2j * np.pi * freqs_fft)
-                        vel_fft[0] = 0
-                        vel_sig = np.fft.irfft(vel_fft, n=n) * 1000
-                        vsi_rms = np.sqrt(np.mean(vel_sig**2))
+                        # --- BƯỚC 2: TÍNH VSI (ĐÚNG CÁCH - không tích phân dưới 0.1 Hz) ---
+                        vsi_rms = self.calculate_vsi_corrected(sig_clean, sampling_rate, vsi_min_freq=0.1)
 
                         # --- BƯỚC 3: PSD via Welch ---
                         nperseg = min(int(sampling_rate * 20), len(sig_clean))
                         f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
                                        window="hann", scaling="density")
 
-                        min_f_range, max_f_range = self.get_column_freq_range(column_name, mode_cfg)
-                        valid = (f >= min_f_range) & (f <= actual_highcut)
-                        f_v = f[valid]; Pxx_v = Pxx[valid]
+                        # Scan toàn bộ phổ (0.1 - actual_highcut) thay vì chỉ trong min_f_range
+                        valid_full_spectrum = (f >= 0.1) & (f <= actual_highcut)
+                        f_v_full = f[valid_full_spectrum]
+                        Pxx_v_full = Pxx[valid_full_spectrum]
+                        
+                        # Dùng toàn bộ phổ cho phân tích
+                        f_v = f_v_full
+                        Pxx_v = Pxx_v_full
 
                         if len(f_v) > 0:
-                            # --- BƯỚC 4: Peak Detection (SNR Filtered) ---
+                            # --- BƯỚC 4: Peak Detection với các tiêu chí nghiêm ngặt ---
+                            # Tính noise floor và median từ toàn bộ phổ
                             noise_floor = np.median(Pxx_v)
-                            pid_c, _ = find_peaks(Pxx_v, prominence=noise_floor * 0.5, height=np.max(Pxx_v) * 0.01)
+                            median_psd = noise_floor
+                            
+                            # Tiêu chí nghiêm ngặt (giống analyze.py)
+                            prominence_db_min = 6.0
+                            snr_db_min = 5.0
+                            amplitude_median_factor = 5.0
+                            fwhm_min_bins = 2.0
+                            
+                            # Tính prominence threshold từ dB
+                            prominence_linear = 10 ** (prominence_db_min / 10.0)
+                            prominence_threshold = median_psd * prominence_linear
+                            
+                            # Height threshold: so với median với factor
+                            height_threshold = median_psd * amplitude_median_factor
+                            
+                            # Tìm peaks trong TOÀN BỘ PHỔ với prominence và height threshold nghiêm ngặt
+                            pid_c, properties = find_peaks(Pxx_v, 
+                                                           prominence=prominence_threshold,
+                                                           height=height_threshold,
+                                                           width=1)  # Minimum width = 1 bin
                             
                             peaks = []
+                            peak_details = []
+                            
                             for i in pid_c:
                                 current_f = f_v[i]
+                                
+                                # Tính prominence thực sự (dB)
+                                prominence_db = self.calculate_peak_prominence_db(Pxx_v, i)
+                                
+                                # Tính SNR cục bộ (±0.5 Hz)
                                 mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
                                 local_noise = np.median(Pxx_v[mask_noise])
+                                
                                 if local_noise > 0:
                                     snr_db = 10 * np.log10(Pxx_v[i] / local_noise)
-                                    if snr_db >= 5.0: # SNR threshold
+                                    
+                                    # Tính FWHM
+                                    fwhm = self.calculate_fwhm(Pxx_v, i, f_v)
+                                    fwhm_bins = None
+                                    if fwhm is not None and len(f_v) > 1:
+                                        freq_resolution = f_v[1] - f_v[0] if len(f_v) > 1 else 1.0
+                                        fwhm_bins = fwhm / freq_resolution if freq_resolution > 0 else None
+                                    
+                                    # Kiểm tra tất cả các tiêu chí nghiêm ngặt
+                                    passes_snr = snr_db >= snr_db_min
+                                    passes_prominence = prominence_db is not None and prominence_db >= prominence_db_min
+                                    passes_fwhm = fwhm_bins is None or fwhm_bins >= fwhm_min_bins
+                                    
+                                    if passes_snr and passes_prominence and passes_fwhm:
                                         peaks.append((current_f, Pxx_v[i], snr_db))
+                                        peak_details.append({
+                                            'freq': current_f,
+                                            'amplitude': Pxx_v[i],
+                                            'snr_db': snr_db,
+                                            'prominence_db': prominence_db,
+                                            'fwhm_hz': fwhm,
+                                            'fwhm_bins': fwhm_bins
+                                        })
 
-                            # --- BƯỚC 6: Selection Logic ---
+                            # --- BƯỚC 5: Selection Logic - Chọn peak có SNR cao nhất ---
                             chosen_peak = None
-                            peaks.sort(key=lambda x: x[0])
                             if peaks:
+                                # Sort theo SNR (giảm dần) và chọn peak có SNR cao nhất
+                                peaks.sort(key=lambda x: x[2], reverse=True)
                                 chosen_peak = peaks[0]
                             
                             if chosen_peak:
                                 chosen_freq = float(chosen_peak[0])
                                 chosen_amp = float(chosen_peak[1])
+                                
+                                # Tìm peak details tương ứng
+                                chosen_details = None
+                                for detail in peak_details:
+                                    if abs(detail['freq'] - chosen_freq) < 1e-6:
+                                        chosen_details = detail
+                                        break
+                                
                                 if save_plots and MATPLOTLIB_AVAILABLE:
+                                    # Sử dụng toàn bộ phổ cho plot (0.1 - actual_highcut)
                                     self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 
-                                                                min_f_range, actual_highcut, vsi_rms, mode_code, batch_number)
-                                print(f"   🎯 PSD {column_name}: {chosen_freq:.3f} Hz (VSI: {vsi_rms:.3f})")
+                                                                0.1, actual_highcut, vsi_rms, mode_code, batch_number)
+                                
+                                # In thông tin chi tiết
+                                info_str = f"   🎯 PSD {column_name}: {chosen_freq:.3f} Hz (VSI: {vsi_rms:.3f} mm/s)"
+                                if chosen_details:
+                                    info_str += f" | SNR: {chosen_details['snr_db']:.2f} dB"
+                                    info_str += f" | Prominence: {chosen_details['prominence_db']:.2f} dB"
+                                    if chosen_details['fwhm_hz']:
+                                        info_str += f" | FWHM: {chosen_details['fwhm_hz']:.4f} Hz"
+                                print(info_str)
                     except Exception as e:
                         print(f"   ⚠️ PSD failed for {column_name}: {e}")
 
