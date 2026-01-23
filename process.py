@@ -1855,10 +1855,7 @@ class Process:
                             chosen_peak = None
                             peaks.sort(key=lambda x: x[0])
                             if peaks:
-                                if any(k in column_name for k in ['HL_var3', 'SK5', 'TT']):
-                                    chosen_peak = peaks[0]
-                                else:
-                                    chosen_peak = peaks[2] if len(peaks) >= 3 else peaks[0]
+                                chosen_peak = peaks[0]
                             
                             if chosen_peak:
                                 chosen_freq = float(chosen_peak[0])
@@ -2330,65 +2327,67 @@ class Process:
             print(f"❌ Raw directory not found: {raw_dir}")
             return False
 
-        # Recursively find all CSV files in raw directory and subdirectories
-        all_raw_files = []
-        for root, dirs, files in os.walk(raw_dir):
-            for file in files:
-                if file.endswith('.csv'):
-                    # Store relative path from raw directory for consistency
-                    rel_path = os.path.relpath(os.path.join(root, file), raw_dir)
-                    if rel_path == file:  # File is directly in raw directory
-                        all_raw_files.append(file)
-                    else:  # File is in subdirectory, but we still track by filename for compatibility
-                        all_raw_files.append(file)
+        # Check if reprocess_all is enabled
+        reprocess_all = control.get("reprocess_all", False)
+        
+        if not reprocess_all:
+            # Recursively find all CSV files in raw directory and subdirectories
+            all_raw_files = []
+            for root, dirs, files in os.walk(raw_dir):
+                for file in files:
+                    if file.endswith('.csv'):
+                        # Store relative path from raw directory for consistency
+                        rel_path = os.path.relpath(os.path.join(root, file), raw_dir)
+                        if rel_path == file:  # File is directly in raw directory
+                            all_raw_files.append(file)
+                        else:  # File is in subdirectory, but we still track by filename for compatibility
+                            all_raw_files.append(file)
 
-        if not all_raw_files:
-            print(f"❌ No CSV files found in raw directory")
-            # Check if there are segment files to determine last processing state
-            segment_dir = os.path.join(self.in_dir, "segment")
-            if os.path.exists(segment_dir):
-                segment_files = [f for f in os.listdir(segment_dir) if f.endswith('.csv')]
-                if segment_files:
-                    # Sort by timestamp and get the latest segment
-                    segment_files.sort(key=lambda x: self.extract_timestamp_for_sorting(x), reverse=True)
-                    last_segment = segment_files[0]
-                    last_processed_time = self.extract_timestamp_for_sorting(last_segment)
+            if not all_raw_files:
+                print(f"❌ No CSV files found in raw directory")
+                # Check if there are segment files to determine last processing state
+                segment_dir = os.path.join(self.in_dir, "segment")
+                if os.path.exists(segment_dir):
+                    segment_files = [f for f in os.listdir(segment_dir) if f.endswith('.csv')]
+                    if segment_files:
+                        # Sort by timestamp and get the latest segment
+                        segment_files.sort(key=lambda x: self.extract_timestamp_for_sorting(x), reverse=True)
+                        last_segment = segment_files[0]
+                        last_processed_time = self.extract_timestamp_for_sorting(last_segment)
 
-                    # Initialize/update tracking based on last processed segment
-                    tracking_file = os.path.join(self.in_dir, "process_tracking.txt")
-                    try:
-                        with open(tracking_file, "w") as f:
-                            f.write(f"{last_processed_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                        print(f"📝 Updated process tracking from last segment: {last_processed_time.strftime('%Y-%m-%d %H:%M:%S')}")
-                    except Exception as e:
-                        print(f"⚠️ Failed to update process tracking: {e}")
+                        # Initialize/update tracking based on last processed segment
+                        tracking_file = os.path.join(self.in_dir, "process_tracking.txt")
+                        try:
+                            with open(tracking_file, "w") as f:
+                                f.write(f"{last_processed_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                            print(f"📝 Updated process tracking from last segment: {last_processed_time.strftime('%Y-%m-%d %H:%M:%S')}")
+                        except Exception as e:
+                            print(f"⚠️ Failed to update process tracking: {e}")
+                    else:
+                        print(f"ℹ️ No segment files found either")
                 else:
-                    print(f"ℹ️ No segment files found either")
-            else:
-                print(f"ℹ️ No segment directory found")
-            return False
+                    print(f"ℹ️ No segment directory found")
+                return False
 
-        # Remove duplicates (in case same filename exists in multiple subdirectories)
-        all_raw_files = list(set(all_raw_files))
+            # Remove duplicates (in case same filename exists in multiple subdirectories)
+            all_raw_files = list(set(all_raw_files))
 
-        # Set self.files to existing files for the interval-based logic
-        self.files = all_raw_files
+            # Set self.files to existing files for the interval-based logic
+            self.files = all_raw_files
 
-        # Use interval-based file selection WITH process tracking
-        self.file_check_interval_based_with_tracking()
+            # Use interval-based file selection WITH process tracking
+            self.file_check_interval_based_with_tracking()
 
-        if not self.filter_filenames:
-            return "no_data"
-
-        # Check if we have meaningful data (above minimum threshold)
-        if len(self.filter_filenames) < self.min_files_threshold:
-            print(f"❌ Insufficient data for processing")
-            return False
+            if not self.filter_filenames:
+                return "no_data"
+            
+            # Check if we have meaningful data (above minimum threshold)
+            if len(self.filter_filenames) < self.min_files_threshold:
+                print(f"❌ Insufficient data for processing")
+                return False
 
         # Process the selected files
         try:
-            # Check if reprocess_all is enabled
-            reprocess_all = control.get("reprocess_all", False)
             segment_dir = os.path.join(self.in_dir, "segment")
 
             if reprocess_all:
@@ -2398,18 +2397,9 @@ class Process:
                 if all_segments:
                     print(f"🔄 REPROCESS_ALL mode: Processing all {len(all_segments)} existing segment files")
 
-                    # Remove old output files before reprocessing
-                    print(f"🗑️ Removing old output files before reprocessing...")
-                    for mode_code in modes_to_process:
-                        output_a = f"output_a_{mode_code}.csv"
-                        output_f = f"output_f_{mode_code}.csv"
-                        for old_file in [output_a, output_f]:
-                            if os.path.exists(old_file):
-                                try:
-                                    os.remove(old_file)
-                                    print(f"   🗑️ Removed old file: {old_file}")
-                                except Exception as e:
-                                    print(f"   ⚠️ Could not remove {old_file}: {e}")
+                    # Old output files are NOT removed - we overwrite/update existing timestamps in place
+                    # This allows preserving data from segments that might not be reprocessed in this run (though reprocess_all implies all)
+                    # and ensures safer operation.
 
                     # Process all existing segments
                     for segment_file in all_segments:
@@ -2523,6 +2513,11 @@ if __name__ == "__main__":
 
     # Check if we should run in batch mode (controlled by n_batches > 0)
     n_batches = control.get("n_batches", 1)
+    reprocess_all = control.get("reprocess_all", False)
+
+    if reprocess_all:
+        print("ℹ️ REPROCESS_ALL is enabled: Forcing single-batch execution to prevent looping")
+        n_batches = 1
 
     if n_batches > 0:
         # Batch mode: process n_batches times
