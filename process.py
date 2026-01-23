@@ -1778,12 +1778,8 @@ class Process:
                 except ValueError:
                     segment_timestamp = datetime.now()
 
-            # SYSTEM UNIQUE: Use current_interval_timestamp if available for better boundary alignment
-            if hasattr(self, 'current_interval_timestamp') and self.current_interval_timestamp:
-                interval_end = self.current_interval_timestamp + timedelta(minutes=15)
-                output_timestamp = self.round_timestamp_to_next_15min_boundary(interval_end)
-            else:
-                output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
+            # Always use the segment timestamp from the filename to ensure unique output timestamps
+            output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
 
             print(f"🔄 Processing segment {filename} -> Output: {output_timestamp}")
 
