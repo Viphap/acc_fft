@@ -977,6 +977,7 @@ class FFT:
         save_plots=True,
         reprocess_all=False,
         attention_list=None,
+        skip_dc=False
     ):
         """
         Compute FFT analysis on segment files.
@@ -1106,47 +1107,72 @@ class FFT:
                             print(f"   🎯 Pattern match '{p}' in attention_list for {column}: using PSD")
                             break
 
+                # Processing Logic:
+                # 1. If use_psd: try PSD. If result is 0.0 (fail), fallback to FFT with skip_dc=True
+                # 2. If not use_psd: use FFT with skip_dc=False (keep existing strategy)
+                
+                method_used = "NONE"
+                max_frequency = 0.0 # Initialize
+                max_amplitude = 0.0 # Initialize
+                current_skip_dc = False # Initialize for FFT logic
+
                 if use_psd:
-                    # Use PSD
+                    # Attempt PSD
                     max_frequency, max_amplitude = self._compute_psd(
                         sampling_rate, numeric_signal, 
                         c_freq_min if c_freq_min is not None else 0.1, 
                         c_freq_max if c_freq_max is not None else sampling_rate/2,
                         filename, column, save_plots
                     )
+                    
+                    if max_frequency == 0.0:
+                        print(f"   ⚠️ PSD failed for {column}, falling back to FFT and skipping DC")
+                        current_skip_dc = True
+                        method_used = "FFT (Fallback)"
+                    else:
+                        method_used = "PSD"
+                        current_skip_dc = False # Not used for PSD result anyway
                 else:
-                    # Use FFT (Existing Logic)
+                    # Non-attention columns: use FFT, no DC skip
+                    current_skip_dc = False
+                    method_used = "FFT"
+
+                if method_used.startswith("FFT"):
+                    # Use FFT Logic
                     signal = numeric_signal.values
                     detrended_signal = signal - np.mean(signal)
                     
                     n = len(detrended_signal)
                     fft_result = np.fft.fft(detrended_signal)
                     freq = np.fft.fftfreq(n, d=1 / sampling_rate)
-                    freq_no_dc = freq
                     
                     amplitudes = np.abs(fft_result) / n
                     
-                    # Skip DC component (0 Hz) for all columns
-                    amplitudes_no_dc = amplitudes  # Skip DC component
+                    if current_skip_dc:
+                        freq_no_dc = freq[1:]
+                        amplitudes_no_dc = amplitudes[1:]
+                    else:
+                        freq_no_dc = freq
+                        amplitudes_no_dc = amplitudes
                     
                     # Filter frequencies and corresponding amplitudes if ranges are defined
                     if c_freq_min is not None and c_freq_max is not None:
                         mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
                         filtered_freq = freq_no_dc[mask]
                         filtered_amplitudes = amplitudes_no_dc[mask]
-                        print(f"   🔍 Mode filtering for {column}: {c_freq_min}-{c_freq_max} Hz, found {len(filtered_freq)} frequencies")
+                        print(f"   🔍 Mode filtering for {column} ({method_used}): {c_freq_min}-{c_freq_max} Hz, found {len(filtered_freq)} frequencies")
                     else:
                         # No filtering
                         filtered_freq = freq_no_dc
                         filtered_amplitudes = amplitudes_no_dc
-                        print(f"   🔍 No filtering for {column}: using full spectrum ({len(filtered_freq)} frequencies)")
+                        print(f"   🔍 No filtering for {column} ({method_used}): using full spectrum ({len(filtered_freq)} frequencies)")
                     
                     # Find the maximum amplitude and its corresponding frequency in the filtered range
                     if len(filtered_amplitudes) > 0:
                         max_amplitude_idx = np.argmax(filtered_amplitudes)
                         max_frequency = filtered_freq[max_amplitude_idx]
                         max_amplitude = filtered_amplitudes[max_amplitude_idx]
-                        print(f"   📍 Peak found for {column}: {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
+                        print(f"   📍 Peak found for {column} ({method_used}): {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
                     else:
                         print(f"   ⚠️ No valid frequencies found for {column} in range {c_freq_min}-{c_freq_max} Hz")
                         max_frequency = 0
@@ -1211,63 +1237,7 @@ class FFT:
                 segment_amp_data[column + "_amp"] = max_amplitude
                 valid_column_count += 1
                 
-                # Create and save frequency vs amplitude plot if requested
-                if save_plots:
-                    # Create plots directory if it doesn't exist (in output directory)
-                    plots_dir = os.path.join(self.output_dir, "plots")
-                    os.makedirs(plots_dir, exist_ok=True)
-                    
-                    # Create plot filename (remove .csv extension and clean up)
-                    plot_filename = (
-                        filename.replace(".csv", "").replace(" ", "_").replace(":", "-")
-                    )
-                    plot_path = os.path.join(
-                        plots_dir, f"freq_amp_{plot_filename}_{column}.png"
-                    )
-                    
-                    # Create frequency vs amplitude plot showing filtered range and peaks
-                    plt.figure(figsize=(12, 8))
-                    
-                    # Find overall segment peak (from entire spectrum)
-                    overall_peak_idx = np.argmax(amplitudes_no_dc)
-                    overall_peak_freq = freq_no_dc[overall_peak_idx]
-                    overall_peak_amp = amplitudes_no_dc[overall_peak_idx]
-                    
-                    # Plot complete frequency spectrum (visible gray background)
-                    plt.plot(freq_no_dc, amplitudes_no_dc, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
-                    
-                    # Highlight the frequency range for this mode
-                    
-                    # Highlight the frequency range for this mode
-                    if c_freq_min is not None and c_freq_max is not None:
-                        # Show filtered range prominently
-                        mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
-                        plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8, 
-                                label=f"Mode Range ({c_freq_min}-{c_freq_max} Hz)")
-                        plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=30, alpha=0.8)
-                        
-                        # Add vertical lines to show the filter boundaries
-                        plt.axvline(x=c_freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {c_freq_min}-{c_freq_max} Hz')
-                        plt.axvline(x=c_freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
-                        
-                        # Highlight the peak within the filtered range
-                        plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5, 
-                                  label=f'Peak: {max_frequency:.3f} Hz, {max_amplitude:.6f}')
-                    else:
-                        # For non-filtered columns, just highlight the overall peak
-                        plt.scatter(overall_peak_freq, overall_peak_amp, c="red", s=100, zorder=5, 
-                                  label=f'Peak: {overall_peak_freq:.3f} Hz, {overall_peak_amp:.6f}')
-                    
-                    plt.xlabel("Frequency (Hz)")
-                    plt.ylabel("Amplitude")
-                    plt.title(f"FFT Analysis: {column} - {plot_filename}")
-                    plt.legend()
-                    plt.grid(True, alpha=0.3)
-                    plt.tight_layout()
-                    plt.savefig(plot_path, dpi=300, bbox_inches="tight")
-                    plt.close()
-                    print(f"   📊 Saved plot: {plot_path}")
-            
+                
             print(f"✅ Processed {valid_column_count} valid columns from {filename}")
             
             # Immediately append this segment's results to the output CSVs
