@@ -1930,9 +1930,10 @@ class Process:
 
                 chosen_freq = 0.0
                 chosen_amp = 0.0
+                method_used = "NONE"
 
                 if is_attention:
-                    # STRICTLY apply PSD Strategy for attention columns
+                    # Attempt PSD Strategy for attention columns
                     try:
                         sig_raw = numeric_signal.to_numpy(dtype=float)
                         
@@ -1958,121 +1959,73 @@ class Process:
 
                         # Scan toàn bộ phổ (0.1 - actual_highcut) thay vì chỉ trong min_f_range
                         valid_full_spectrum = (f >= 0.1) & (f <= actual_highcut)
-                        f_v_full = f[valid_full_spectrum]
-                        Pxx_v_full = Pxx[valid_full_spectrum]
-                        
-                        # Dùng toàn bộ phổ cho phân tích
-                        f_v = f_v_full
-                        Pxx_v = Pxx_v_full
+                        f_v = f[valid_full_spectrum]
+                        Pxx_v = Pxx[valid_full_spectrum]
 
                         if len(f_v) > 0:
-                            # --- BƯỚC 4: Peak Detection với các tiêu chí nghiêm ngặt ---
-                            # Tính noise floor và median từ toàn bộ phổ
+                            # --- BƯỚC 4: Peak Detection ---
                             noise_floor = np.median(Pxx_v)
                             median_psd = noise_floor
                             
-                            # Tiêu chí nghiêm ngặt (giống analyze.py)
                             prominence_db_min = 6.0
                             snr_db_min = 5.0
                             amplitude_median_factor = 5.0
                             fwhm_min_bins = 2.0
                             
-                            # Tính prominence threshold từ dB
-                            prominence_linear = 10 ** (prominence_db_min / 10.0)
-                            prominence_threshold = median_psd * prominence_linear
-                            
-                            # Height threshold: so với median với factor
+                            prominence_threshold = median_psd * (10 ** (prominence_db_min / 10.0))
                             height_threshold = median_psd * amplitude_median_factor
                             
-                            # Tìm peaks trong TOÀN BỘ PHỔ với prominence và height threshold nghiêm ngặt
-                            pid_c, properties = find_peaks(Pxx_v, 
-                                                           prominence=prominence_threshold,
-                                                           height=height_threshold,
-                                                           width=1)  # Minimum width = 1 bin
+                            pid_c, _ = find_peaks(Pxx_v, prominence=prominence_threshold, height=height_threshold, width=1)
                             
                             peaks = []
-                            peak_details = []
-                            
                             for i in pid_c:
                                 current_f = f_v[i]
-                                
-                                # Tính prominence thực sự (dB)
                                 prominence_db = self.calculate_peak_prominence_db(Pxx_v, i)
-                                
-                                # Tính SNR cục bộ (±0.5 Hz)
                                 mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
                                 local_noise = np.median(Pxx_v[mask_noise])
                                 
                                 if local_noise > 0:
                                     snr_db = 10 * np.log10(Pxx_v[i] / local_noise)
-                                    
-                                    # Tính FWHM
                                     fwhm = self.calculate_fwhm(Pxx_v, i, f_v)
-                                    fwhm_bins = None
-                                    if fwhm is not None and len(f_v) > 1:
-                                        freq_resolution = f_v[1] - f_v[0] if len(f_v) > 1 else 1.0
-                                        fwhm_bins = fwhm / freq_resolution if freq_resolution > 0 else None
+                                    fwhm_bins = fwhm / (f_v[1] - f_v[0]) if fwhm is not None and len(f_v) > 1 else None
                                     
-                                    # Kiểm tra tất cả các tiêu chí nghiêm ngặt
-                                    passes_snr = snr_db >= snr_db_min
-                                    passes_prominence = prominence_db is not None and prominence_db >= prominence_db_min
-                                    passes_fwhm = fwhm_bins is None or fwhm_bins >= fwhm_min_bins
-                                    
-                                    if passes_snr and passes_prominence and passes_fwhm:
+                                    if snr_db >= snr_db_min and prominence_db is not None and prominence_db >= prominence_db_min and (fwhm_bins is None or fwhm_bins >= fwhm_min_bins):
                                         peaks.append((current_f, Pxx_v[i], snr_db))
-                                        peak_details.append({
-                                            'freq': current_f,
-                                            'amplitude': Pxx_v[i],
-                                            'snr_db': snr_db,
-                                            'prominence_db': prominence_db,
-                                            'fwhm_hz': fwhm,
-                                            'fwhm_bins': fwhm_bins
-                                        })
 
-                            # --- BƯỚC 5: Selection Logic - Chọn peak có SNR cao nhất ---
-                            chosen_peak = None
                             if peaks:
-                                # Sort theo SNR (giảm dần) và chọn peak có SNR cao nhất
                                 peaks.sort(key=lambda x: x[2], reverse=True)
                                 chosen_peak = peaks[0]
-                            
-                            if chosen_peak:
                                 chosen_freq = float(chosen_peak[0])
                                 chosen_amp = float(chosen_peak[1])
-                                
-                                # Tìm peak details tương ứng
-                                chosen_details = None
-                                for detail in peak_details:
-                                    if abs(detail['freq'] - chosen_freq) < 1e-6:
-                                        chosen_details = detail
-                                        break
+                                method_used = "PSD"
                                 
                                 if save_plots and MATPLOTLIB_AVAILABLE:
-                                    # Sử dụng toàn bộ phổ cho plot (0.1 - actual_highcut)
-                                    self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 
-                                                                0.1, actual_highcut, vsi_rms, mode_code, batch_number)
+                                    self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 0.1, actual_highcut, vsi_rms, mode_code, batch_number)
                                 
-                                # In thông tin chi tiết
-                                info_str = f"   🎯 PSD {column_name}: {chosen_freq:.3f} Hz (VSI: {vsi_rms:.3f} mm/s)"
-                                if chosen_details:
-                                    info_str += f" | SNR: {chosen_details['snr_db']:.2f} dB"
-                                    info_str += f" | Prominence: {chosen_details['prominence_db']:.2f} dB"
-                                    if chosen_details['fwhm_hz']:
-                                        info_str += f" | FWHM: {chosen_details['fwhm_hz']:.4f} Hz"
-                                print(info_str)
+                                print(f"   🎯 PSD for {column_name}: {chosen_freq:.3f} Hz (SNR: {peaks[0][2]:.2f} dB)")
                     except Exception as e:
                         print(f"   ⚠️ PSD failed for {column_name}: {e}")
 
+                    if chosen_freq == 0.0:
+                        print(f"   ⚠️ PSD failed/no mode for {column_name}, falling back to FFT (skip DC)")
+                        method_used = "FFT (Fallback)"
+                        skip_dc = True
                 else:
-                    # STRICTLY apply FFT for non-attention columns (Standard FFT)
+                    # Non-attention columns: use FFT and keep DC component (existing strategy)
+                    method_used = "FFT"
+                    skip_dc = False
+
+                if method_used.startswith("FFT"):
                     try:
                         sig_fft = numeric_signal.to_numpy(dtype=float)
-                        sig_fft = sig_fft - np.nanmean(sig_fft)
-                        n = len(sig_fft)
+                        sig_fft = detrend(sig_fft) # Remove linear trend
+                        n_len = len(sig_fft)
                         fft_values = np.fft.fft(sig_fft)
-                        freqs = np.fft.fftfreq(n, d=1/sampling_rate)[: n//2]
-                        magnitude = np.abs(fft_values)[: n//2] / n
-                        freqs = freqs[1:]; magnitude = magnitude[1:]
+                        freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)
+                        magnitude = np.abs(fft_values) / n_len
+                        
+                        if skip_dc:
+                            freqs = freqs[1:]; magnitude = magnitude[1:]
                         
                         minf, maxf = self.get_column_freq_range(column_name, mode_cfg)
                         mask = (freqs >= minf) & (freqs <= maxf)
@@ -2080,9 +2033,12 @@ class Process:
                             idx = np.argmax(magnitude[mask])
                             chosen_freq = float(freqs[mask][idx])
                             chosen_amp = float(magnitude[mask][idx])
+                            print(f"   📍 Peak found for {column_name} ({method_used}): {chosen_freq:.3f} Hz, Amp: {chosen_amp:.6f}")
                             if save_plots and MATPLOTLIB_AVAILABLE:
                                 self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
                                                    output_timestamp, minf, maxf, mode_code, batch_number)
+                        else:
+                            print(f"   ⚠️ No valid frequencies found for {column_name} ({method_used}) in range {minf}-{maxf} Hz")
                     except Exception as e:
                         print(f"   ⚠️ FFT failed for {column_name}: {e}")
 
