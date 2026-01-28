@@ -1121,13 +1121,13 @@ class FFT:
                     
                     n = len(detrended_signal)
                     fft_result = np.fft.fft(detrended_signal)
-                    freq = np.fft.fftfreq(n, d=1 / sampling_rate)[: n // 2]
-                    freq_no_dc = freq[1:]
+                    freq = np.fft.fftfreq(n, d=1 / sampling_rate)
+                    freq_no_dc = freq
                     
-                    amplitudes = np.abs(fft_result)[: n // 2] / n
+                    amplitudes = np.abs(fft_result) / n
                     
                     # Skip DC component (0 Hz) for all columns
-                    amplitudes_no_dc = amplitudes[1:]  # Skip DC component
+                    amplitudes_no_dc = amplitudes  # Skip DC component
                     
                     # Filter frequencies and corresponding amplitudes if ranges are defined
                     if c_freq_min is not None and c_freq_max is not None:
