@@ -3,12 +3,16 @@ import json
 import os
 import re
 import time
+import concurrent.futures
+import multiprocessing
 from datetime import datetime, timedelta
 
 from scipy.signal import welch, find_peaks, detrend, butter, filtfilt, peak_widths
 from scipy.stats import linregress
 
 try:
+    import matplotlib
+    matplotlib.use('Agg') # Set non-interactive backend for parallel processing
     import matplotlib.pyplot as plt
     MATPLOTLIB_AVAILABLE = True
 except ImportError:
@@ -1829,7 +1833,7 @@ class Process:
 
         if reprocess_all:
             files_to_process = all_csv_files
-            print("Processing all segment files (reprocess_all=True)")
+            print(f"Processing all {len(files_to_process)} segment files (reprocess_all=True)")
         elif specific_segment:
             if specific_segment in all_csv_files:
                 files_to_process = [specific_segment]
@@ -1841,239 +1845,232 @@ class Process:
             processed_files = self.get_already_processed_segments(output_f, output_a)
             unprocessed_files = [f for f in all_csv_files if f not in processed_files]
             if unprocessed_files:
-                if reprocess_all:
-                    files_to_process = all_csv_files
-                    print(f"REPROCESS_ALL mode: Processing all {len(files_to_process)} segment files")
-                elif len(unprocessed_files) > 1:
-                    unprocessed_files.sort(key=lambda x: self.extract_timestamp_for_sorting(x), reverse=True)
-                    files_to_process = [unprocessed_files[0]]
-                    print(f"Processing latest segment file: {files_to_process[0]}")
-                else:
-                    files_to_process = unprocessed_files
-                    print(f"Processing {len(unprocessed_files)} new segment file")
+                unprocessed_files.sort(key=lambda x: self.extract_timestamp_for_sorting(x), reverse=True)
+                files_to_process = [unprocessed_files[0]]
+                print(f"Processing latest segment file: {files_to_process[0]}")
             else:
-                if reprocess_all:
-                    files_to_process = all_csv_files
-                    print(f"REPROCESS_ALL mode: Reprocessing all {len(files_to_process)} segment files")
-                else:
-                    print("All segment files have already been processed")
-                    return None, []
+                print("All segment files have already been processed")
+                return None, []
 
         # Pre-calculate attention patterns for efficiency
         attention_patterns = [str(p).lower() for p in control.get("mode_attention", [])] if control else []
         file_reports = []
 
-        # Process each CSV file
-        for filename in files_to_process:
-            file_path = os.path.join(segment_dir, filename)
+        # Branch between parallel and sequential processing
+        if reprocess_all and len(files_to_process) > 4:
+            num_workers = min(multiprocessing.cpu_count(), len(files_to_process))
+            print(f"🚀 Using {num_workers} workers for parallel PSD processing...")
             
-            # Dictionary to store results for this specific file
-            current_file_results = {}
-
-            try:
-                data = pd.read_csv(file_path, engine="python", on_bad_lines='skip')
-                if data is None or data.empty:
-                    continue
-            except Exception as e:
-                print(f"❌ Failed to read {filename}: {e}")
-                continue
-
-            # Set the timestamp column as index
-            timestamp_col = self.get_timestamp_column_name(control)
-            if timestamp_col in data.columns:
-                data = data.set_index(timestamp_col)
-            else:
-                timestamp_candidates = ['Timestamp', 'timestamp', 'Time', 'time', 'Unnamed: 0']
-                for candidate in timestamp_candidates:
-                    if candidate in data.columns:
-                        data = data.set_index(candidate)
-                        break
-
-            # Handle timestamps
-            if len(data) > 0:
-                try:
-                    data.index = pd.to_datetime(data.index, errors='coerce')
-                    data = data[data.index.notna()]
-                except Exception:
-                    data.index = range(len(data))
-            else:
-                data.index = range(len(data))
-
-            # Compute segment-level output timestamp
-            segment_timestamp_str = filename.replace('.csv', '').replace('segment_', '')
-            try:
-                segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y-%m-%d_%H-%M-%S')
-            except ValueError:
-                try:
-                    segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y%m%d_%H%M%S')
-                except ValueError:
-                    segment_timestamp = datetime.now()
-
-            # Always use the segment timestamp from the filename to ensure unique output timestamps
-            output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
-
-            print(f"🔄 Processing segment {filename} -> Output: {output_timestamp}")
-
-            # Process each column
-            for column_name in data.columns:
-                if column_name == timestamp_col:
-                    continue
-
-                column_data = data[column_name].dropna()
+            with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+                futures = {
+                    executor.submit(
+                        self._process_single_segment_psd, 
+                        filename, sampling_rate, mode_cfg, save_plots, 
+                        control, mode_code, batch_number, attention_patterns, False # verbose=False
+                    ): filename for filename in files_to_process
+                }
                 
-                # Check if this column requires attention (PSD) processing
-                is_attention = any(p in column_name.lower() for p in attention_patterns)
-
-                numeric_signal = pd.to_numeric(column_data, errors="coerce").dropna()
-                if len(numeric_signal) < 10:
-                    continue
-
-                chosen_freq = 0.0
-                chosen_amp = 0.0
-                method_used = "NONE"
-
-                if is_attention:
-                    # Attempt PSD Strategy for attention columns
+                for i, future in enumerate(concurrent.futures.as_completed(futures)):
+                    filename = futures[future]
                     try:
-                        sig_raw = numeric_signal.to_numpy(dtype=float)
-                        
-                        # --- BƯỚC 1: PRE-PROCESSING ---
-                        sig_detrended = detrend(sig_raw)
-                        nyq = 0.5 * sampling_rate
-                        actual_lowcut = 0.2
-                        actual_highcut = min(20.0, nyq * 0.95)
-                        
-                        if len(sig_detrended) > 31:
-                            b, a = butter(4, [actual_lowcut/nyq, actual_highcut/nyq], btype='band')
-                            sig_clean = filtfilt(b, a, sig_detrended)
-                        else:
-                            sig_clean = sig_detrended
+                        out_ts, res, report = future.result()
+                        if out_ts and res:
+                            file_reports.append(report)
+                            # Save results
+                            freq_df = pd.DataFrame()
+                            amp_df = pd.DataFrame()
+                            for col, r in res.items():
+                                freq_df = pd.concat([freq_df, pd.Series(r['frequency'], name=f"{col}_freq")], axis=1)
+                                amp_df = pd.concat([amp_df, pd.Series(r['amplitude'], name=f"{col}_amp")], axis=1)
 
-                        # --- BƯỚC 2: TÍNH VSI (ĐÚNG CÁCH - không tích phân dưới 0.1 Hz) ---
-                        vsi_rms = self.calculate_vsi_corrected(sig_clean, sampling_rate, vsi_min_freq=0.1)
+                            self.merge_output_files_properly(freq_df, output_f, "frequency")
+                            self.merge_output_files_properly(amp_df, output_a, "amplitude")
 
-                        # --- BƯỚC 3: PSD via Welch ---
-                        nperseg = min(int(sampling_rate * 20), len(sig_clean))
-                        f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
-                                       window="hann", scaling="density")
-
-                        # Scan toàn bộ phổ (0.1 - actual_highcut) thay vì chỉ trong min_f_range
-                        valid_full_spectrum = (f >= 0.1) & (f <= actual_highcut)
-                        f_v = f[valid_full_spectrum]
-                        Pxx_v = Pxx[valid_full_spectrum]
-
-                        if len(f_v) > 0:
-                            # --- BƯỚC 4: Peak Detection ---
-                            noise_floor = np.median(Pxx_v)
-                            median_psd = noise_floor
-                            
-                            prominence_db_min = 6.0
-                            snr_db_min = 5.0
-                            amplitude_median_factor = 5.0
-                            fwhm_min_bins = 2.0
-                            
-                            prominence_threshold = median_psd * (10 ** (prominence_db_min / 10.0))
-                            height_threshold = median_psd * amplitude_median_factor
-                            
-                            pid_c, _ = find_peaks(Pxx_v, prominence=prominence_threshold, height=height_threshold, width=1)
-                            
-                            peaks = []
-                            for i in pid_c:
-                                current_f = f_v[i]
-                                prominence_db = self.calculate_peak_prominence_db(Pxx_v, i)
-                                mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
-                                local_noise = np.median(Pxx_v[mask_noise])
-                                
-                                if local_noise > 0:
-                                    snr_db = 10 * np.log10(Pxx_v[i] / local_noise)
-                                    fwhm = self.calculate_fwhm(Pxx_v, i, f_v)
-                                    fwhm_bins = fwhm / (f_v[1] - f_v[0]) if fwhm is not None and len(f_v) > 1 else None
-                                    
-                                    if snr_db >= snr_db_min and prominence_db is not None and prominence_db >= prominence_db_min and (fwhm_bins is None or fwhm_bins >= fwhm_min_bins):
-                                        peaks.append((current_f, Pxx_v[i], snr_db))
-
-                            if peaks:
-                                peaks.sort(key=lambda x: x[2], reverse=True)
-                                chosen_peak = peaks[0]
-                                chosen_freq = float(chosen_peak[0])
-                                chosen_amp = float(chosen_peak[1])
-                                method_used = "PSD"
-                                
-                                if save_plots and MATPLOTLIB_AVAILABLE:
-                                    self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 0.1, actual_highcut, vsi_rms, mode_code, batch_number)
-                                
-                                print(f"   🎯 PSD for {column_name}: {chosen_freq:.3f} Hz (SNR: {peaks[0][2]:.2f} dB)")
+                        if (i + 1) % max(1, len(files_to_process) // 10) == 0 or (i + 1) == len(files_to_process):
+                            print(f"📊 Progress: {i + 1}/{len(files_to_process)} segments processed ({(i+1)/len(files_to_process)*100:.1f}%)")
                     except Exception as e:
-                        print(f"   ⚠️ PSD failed for {column_name}: {e}")
+                        print(f"❌ Error processing {filename} in parallel: {e}")
+        else:
+            # Sequential processing
+            for filename in files_to_process:
+                out_ts, res, report = self._process_single_segment_psd(
+                    filename, sampling_rate, mode_cfg, save_plots, 
+                    control, mode_code, batch_number, attention_patterns, True
+                )
+                
+                if out_ts and res:
+                    file_reports.append(report)
+                    freq_df = pd.DataFrame()
+                    amp_df = pd.DataFrame()
+                    for col, r in res.items():
+                        freq_df = pd.concat([freq_df, pd.Series(r['frequency'], name=f"{col}_freq")], axis=1)
+                        amp_df = pd.concat([amp_df, pd.Series(r['amplitude'], name=f"{col}_amp")], axis=1)
 
-                    if chosen_freq == 0.0:
-                        print(f"   ⚠️ PSD failed/no mode for {column_name}, falling back to FFT (skip DC)")
-                        method_used = "FFT (Fallback)"
-                        skip_dc = True
-                else:
-                    # Non-attention columns: use FFT and keep DC component (existing strategy)
-                    method_used = "FFT"
-                    skip_dc = False
+                    print(f"💾 Saving results for {filename}...")
+                    self.merge_output_files_properly(freq_df, output_f, "frequency")
+                    self.merge_output_files_properly(amp_df, output_a, "amplitude")
 
-                if method_used.startswith("FFT"):
-                    try:
-                        sig_fft = numeric_signal.to_numpy(dtype=float)
-                        sig_fft = detrend(sig_fft) # Remove linear trend
-                        n_len = len(sig_fft)
-                        fft_values = np.fft.fft(sig_fft)
-                        freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)
-                        magnitude = np.abs(fft_values) / n_len
+                    if control and mode_code:
+                        mqtt_data = self.get_unpublished_data_for_mqtt(output_f, output_a, control, mode_code)
+                        if mqtt_data:
+                            self.publish_to_mqtt(mqtt_data, control, mode_code)
+
+        return None, file_reports
+
+    def _process_single_segment_psd(self, filename, sampling_rate, mode_cfg, save_plots, 
+                                   control, mode_code, batch_number, attention_patterns, verbose=True):
+        """Helper to process a single segment for PSD/FFT analysis."""
+        segment_dir = os.path.join(self.in_dir, "segment")
+        file_path = os.path.join(segment_dir, filename)
+        current_file_results = {}
+
+        try:
+            data = pd.read_csv(file_path, engine="python", on_bad_lines='skip')
+            if data is None or data.empty:
+                return None, None, None
+        except Exception as e:
+            if verbose: print(f"❌ Failed to read {filename}: {e}")
+            return None, None, None
+
+        timestamp_col = self.get_timestamp_column_name(control)
+        if timestamp_col in data.columns:
+            data = data.set_index(timestamp_col)
+        else:
+            timestamp_candidates = ['Timestamp', 'timestamp', 'Time', 'time', 'Unnamed: 0']
+            for candidate in timestamp_candidates:
+                if candidate in data.columns:
+                    data = data.set_index(candidate)
+                    break
+
+        if len(data) > 0:
+            try:
+                data.index = pd.to_datetime(data.index, errors='coerce')
+                data = data[data.index.notna()]
+            except Exception:
+                data.index = range(len(data))
+        else:
+            data.index = range(len(data))
+
+        segment_timestamp_str = filename.replace('.csv', '').replace('segment_', '')
+        try:
+            segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y-%m-%d_%H-%M-%S')
+        except ValueError:
+            try:
+                segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y%m%d_%H%M%S')
+            except ValueError:
+                segment_timestamp = datetime.now()
+
+        output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
+        if verbose: print(f"🔄 Processing segment {filename} -> Output: {output_timestamp}")
+
+        for column_name in data.columns:
+            if column_name == timestamp_col: continue
+
+            column_data = data[column_name].dropna()
+            is_attention = any(p in column_name.lower() for p in attention_patterns)
+            numeric_signal = pd.to_numeric(column_data, errors="coerce").dropna()
+            if len(numeric_signal) < 10: continue
+
+            chosen_freq = 0.0
+            chosen_amp = 0.0
+            method_used = "NONE"
+
+            if is_attention:
+                try:
+                    sig_raw = numeric_signal.to_numpy(dtype=float)
+                    sig_detrended = detrend(sig_raw)
+                    nyq = 0.5 * sampling_rate
+                    actual_lowcut = 0.2
+                    actual_highcut = min(20.0, nyq * 0.95)
+                    
+                    if len(sig_detrended) > 31:
+                        b, a = butter(4, [actual_lowcut/nyq, actual_highcut/nyq], btype='band')
+                        sig_clean = filtfilt(b, a, sig_detrended)
+                    else:
+                        sig_clean = sig_detrended
+
+                    vsi_rms = self.calculate_vsi_corrected(sig_clean, sampling_rate, vsi_min_freq=0.1)
+                    nperseg = min(int(sampling_rate * 20), len(sig_clean))
+                    f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
+                                   window="hann", scaling="density")
+
+                    valid_full_spectrum = (f >= 0.1) & (f <= actual_highcut)
+                    f_v = f[valid_full_spectrum]
+                    Pxx_v = Pxx[valid_full_spectrum]
+
+                    if len(f_v) > 0:
+                        noise_floor = np.median(Pxx_v)
+                        prominence_db_min, snr_db_min = 6.0, 5.0
+                        height_threshold = noise_floor * 5.0
+                        prom_thresh = noise_floor * (10 ** (6.0/10.0))
                         
-                        if skip_dc:
-                            freqs = freqs[1:]; magnitude = magnitude[1:]
-                        
-                        minf, maxf = self.get_column_freq_range(column_name, mode_cfg)
-                        mask = (freqs >= minf) & (freqs <= maxf)
-                        if any(mask):
-                            idx = np.argmax(magnitude[mask])
-                            chosen_freq = float(freqs[mask][idx])
-                            chosen_amp = float(magnitude[mask][idx])
-                            print(f"   📍 Peak found for {column_name} ({method_used}): {chosen_freq:.3f} Hz, Amp: {chosen_amp:.6f}")
+                        pid_c, _ = find_peaks(Pxx_v, prominence=prom_thresh, height=height_threshold, width=1)
+                        peaks = []
+                        for i in pid_c:
+                            current_f = f_v[i]
+                            prominence_db = self.calculate_peak_prominence_db(Pxx_v, i)
+                            mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
+                            local_noise = np.median(Pxx_v[mask_noise])
+                            if local_noise > 0:
+                                snr_db = 10 * np.log10(Pxx_v[i]/local_noise)
+                                fwhm = self.calculate_fwhm(Pxx_v, i, f_v)
+                                fwhm_bins = fwhm / (f_v[1]-f_v[0]) if fwhm and len(f_v)>1 else None
+                                if snr_db >= 5.0 and prominence_db >= 6.0 and (not fwhm_bins or fwhm_bins >= 2.0):
+                                    peaks.append((current_f, Pxx_v[i], snr_db))
+
+                        if peaks:
+                            peaks.sort(key=lambda x: x[2], reverse=True)
+                            chosen_peak = peaks[0]
+                            chosen_freq, chosen_amp = float(chosen_peak[0]), float(chosen_peak[1])
+                            method_used = "PSD"
                             if save_plots and MATPLOTLIB_AVAILABLE:
-                                self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
-                                                   output_timestamp, minf, maxf, mode_code, batch_number)
-                        else:
-                            print(f"   ⚠️ No valid frequencies found for {column_name} ({method_used}) in range {minf}-{maxf} Hz")
-                    except Exception as e:
-                        print(f"   ⚠️ FFT failed for {column_name}: {e}")
+                                self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 0.1, actual_highcut, vsi_rms, mode_code, batch_number)
+                except Exception as e:
+                    if verbose: print(f"   ⚠️ PSD failed for {column_name}: {e}")
 
-                if column_name not in current_file_results:
-                    current_file_results[column_name] = {'frequency': {}, 'amplitude': {}}
-                current_file_results[column_name]['frequency'][output_timestamp] = chosen_freq
-                current_file_results[column_name]['amplitude'][output_timestamp] = chosen_amp
+                if chosen_freq == 0.0:
+                    method_used = "FFT (Fallback)"
+                    skip_dc = True
+                else:
+                    skip_dc = False
+            else:
+                method_used = "FFT"
+                skip_dc = False
 
-            # Build report for system compatibility
-            success_cols = [c for c in current_file_results if output_timestamp in current_file_results[c]['frequency']]
-            file_reports.append({
-                'segment_file': filename,
-                'timestamp': output_timestamp,
-                'success_columns': success_cols,
-                'failed_columns': [c for c in data.columns if c != timestamp_col and c not in success_cols],
-            })
+            if method_used.startswith("FFT"):
+                try:
+                    sig_fft = numeric_signal.to_numpy(dtype=float)
+                    sig_fft = detrend(sig_fft)
+                    n_len = len(sig_fft)
+                    fft_values = np.fft.fft(sig_fft)
+                    # Take only the first half (positive frequencies)
+                    freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)[:n_len//2]
+                    magnitude = np.abs(fft_values)[:n_len//2] / n_len
+                    
+                    if skip_dc: 
+                        freqs = freqs[1:]; magnitude = magnitude[1:]
+                    
+                    minf, maxf = self.get_column_freq_range(column_name, mode_cfg)
+                    mask = (freqs >= minf) & (freqs <= maxf)
+                    if any(mask):
+                        idx = np.argmax(magnitude[mask])
+                        chosen_freq, chosen_amp = float(freqs[mask][idx]), float(magnitude[mask][idx])
+                        if verbose: print(f"   📍 Peak found for {column_name} ({method_used}): {chosen_freq:.3f} Hz")
+                        if save_plots and MATPLOTLIB_AVAILABLE:
+                            self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
+                                               output_timestamp, minf, maxf, mode_code, batch_number)
+                except Exception as e:
+                    if verbose: print(f"   ⚠️ FFT failed for {column_name}: {e}")
 
-            # Save results IMMEDIATELY for this file
-            if current_file_results:
-                freq_df = pd.DataFrame()
-                amp_df = pd.DataFrame()
-                for col, res in current_file_results.items():
-                    freq_df = pd.concat([freq_df, pd.Series(res['frequency'], name=f"{col}_freq")], axis=1)
-                    amp_df = pd.concat([amp_df, pd.Series(res['amplitude'], name=f"{col}_amp")], axis=1)
+            if column_name not in current_file_results:
+                current_file_results[column_name] = {'frequency': {output_timestamp: chosen_freq}, 'amplitude': {output_timestamp: chosen_amp}}
 
-                print(f"💾 Saving intermediate results for {filename}...")
-                self.merge_output_files_properly(freq_df, output_f, "frequency")
-                self.merge_output_files_properly(amp_df, output_a, "amplitude")
-
-                if control and mode_code:
-                    mqtt_data = self.get_unpublished_data_for_mqtt(output_f, output_a, control, mode_code)
-                    if mqtt_data:
-                        self.publish_to_mqtt(mqtt_data, control, mode_code)
-
-        return data if 'data' in locals() else None, file_reports
+        report = {
+            'segment_file': filename, 'timestamp': output_timestamp,
+            'success_columns': [c for c in current_file_results if output_timestamp in current_file_results[c]['frequency']],
+            'failed_columns': [c for c in data.columns if c != timestamp_col and c not in current_file_results]
+        }
+        return output_timestamp, current_file_results, report
 
     def save_psd_plot(self, column_name, f, Pxx, chosen_peak, peaks,
                       filename, min_freq, max_freq, vsi_rms, mode_code=None, batch_number=None):
@@ -2182,188 +2179,50 @@ class Process:
         # Initialize a dictionary to store the results
         fft_results = {}
 
-        # Process each CSV file
-        for filename in files_to_process:
-            file_path = os.path.join(segment_dir, filename)
-
-            try:
-                # Try multiple CSV reading strategies for robustness
-                data = None
-                try:
-                    data = pd.read_csv(file_path, engine="python", on_bad_lines='skip')
-                except Exception as e1:
+        # Branch between parallel and sequential processing
+        if reprocess_all and len(files_to_process) > 4:
+            num_workers = min(multiprocessing.cpu_count(), len(files_to_process))
+            print(f"🚀 Using {num_workers} workers for parallel FFT processing...")
+            
+            with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+                futures = {
+                    executor.submit(
+                        self._process_single_segment_fft, 
+                        filename, sampling_rate, mode_cfg, save_plots, 
+                        control, mode_code, batch_number, False # verbose=False
+                    ): filename for filename in files_to_process
+                }
+                
+                for i, future in enumerate(concurrent.futures.as_completed(futures)):
+                    filename = futures[future]
                     try:
-                        data = pd.read_csv(file_path, engine="python", on_bad_lines='warn')
-                    except Exception as e2:
-                        try:
-                            data = pd.read_csv(file_path, engine="python", on_bad_lines='skip', quoting=3)
-                        except Exception as e3:
-                            print(f"❌ Failed to read {filename}: {e3}")
-                            continue
+                        out_ts, res = future.result()
+                        if out_ts and res:
+                            # Merge results into fft_results
+                            for col, r in res.items():
+                                if col not in fft_results:
+                                    fft_results[col] = {'frequency': {}, 'amplitude': {}}
+                                fft_results[col]['frequency'].update(r['frequency'])
+                                fft_results[col]['amplitude'].update(r['amplitude'])
 
-                if data is None or data.empty:
-                    print(f"⚠️ No data read from {filename}")
-                    continue
-
-            except Exception as e:
-                print(f"❌ Failed to read {filename}: {e}")
-                continue
-
-            # Get timestamp column name from configuration
-            timestamp_col = self.get_timestamp_column_name(control)
-
-            # Set the timestamp column as index
-            if timestamp_col in data.columns:
-                data = data.set_index(timestamp_col)
-            else:
-                # Try common timestamp column name variations including pandas index column
-                timestamp_candidates = ['Timestamp', 'timestamp', 'Time', 'time', 'DateTime', 'datetime', 'Unnamed: 0']
-                found_timestamp_col = None
-
-                for candidate in timestamp_candidates:
-                    if candidate in data.columns:
-                        found_timestamp_col = candidate
-                        break
-
-                if found_timestamp_col:
-                    data = data.set_index(found_timestamp_col)
-
-            # Handle empty timestamp values and convert to datetime
-            if len(data) > 0:
-                # Filter out various forms of empty/null timestamp values
-                valid_timestamp_mask = (
-                    (data.index != "") &
-                    (data.index.notna()) &
-                    (data.index.astype(str).str.strip() != "") &
-                    (~data.index.astype(str).str.lower().isin(['nan', 'none', 'null', 'na', 'nat']))
-                )
-
-                data = data[valid_timestamp_mask]
-
-                if len(data) == 0:
-                    print(f"   ⚠️ All timestamp values were empty or invalid, using row index")
-                    data.index = range(len(data))
-                else:
-                    try:
-                        data.index = pd.to_datetime(data.index, errors='coerce')
-                        # Remove any NaT values that couldn't be parsed
-                        data = data[data.index.notna()]
-                        if len(data) == 0:
-                            print(f"   ⚠️ All timestamps failed to parse, using row index")
-                            data.index = range(len(data))
+                        if (i + 1) % max(1, len(files_to_process) // 10) == 0 or (i + 1) == len(files_to_process):
+                            print(f"📊 Progress: {i + 1}/{len(files_to_process)} segments processed ({(i+1)/len(files_to_process)*100:.1f}%)")
                     except Exception as e:
-                        print(f"   ⚠️ Could not convert timestamps: {e}, using row index")
-                        data.index = range(len(data))
-            else:
-                data.index = range(len(data))
-
-            # Get column frequency ranges from mode configuration
-            column_ranges = {}
-            if mode_cfg:
-                for column in data.columns:
-                    min_freq, max_freq = self.get_column_freq_range(column, mode_cfg)
-                    column_ranges[column] = (min_freq, max_freq)
-
-            # Process each column
-            for column_name in data.columns:
-                if column_name == timestamp_col:
-                    continue
-
-                # Get data for this column
-                column_data = data[column_name].dropna()
-
-                if len(column_data) < 10:
-                    continue
-
-                # Get frequency range for this column
-                if column_name in column_ranges:
-                    min_freq, max_freq = column_ranges[column_name]
-                else:
-                    min_freq, max_freq = 0.1, 50.0  # Default range
-
-                # Perform FFT
-                try:
-                    # Detrend the data (remove linear trend)
-                    column_data_detrended = column_data - column_data.mean()
-
-                    # Compute FFT
-                    n = len(column_data_detrended)
-                    fft_values = np.fft.fft(column_data_detrended)
-                    freqs = np.fft.fftfreq(n, d=1/sampling_rate)[: n//2]
-
-                    # Get magnitude (amplitude)
-                    magnitude = np.abs(fft_values)[: n//2] / n
-
-                    # Skip DC component
-                    freqs = freqs[1:]
-                    magnitude = magnitude[1:]
-
-                    # Only keep positive frequencies and apply frequency filter
-
-                    # Apply frequency range filter
-                    freq_range_mask = (freqs >= min_freq) & (freqs <= max_freq)
-                    freqs_filtered = freqs[freq_range_mask]
-                    magnitude_filtered = magnitude[freq_range_mask]
-
-                    if len(freqs_filtered) == 0:
-                        print(f"   ⚠️ No frequencies in range {min_freq}-{max_freq} Hz for {column_name}")
-                        continue
-
-                    # Find dominant frequency (peak frequency)
-                    peak_idx = np.argmax(magnitude_filtered)
-                    dominant_freq = freqs_filtered[peak_idx]
-                    dominant_amplitude = magnitude_filtered[peak_idx]
-
-                    # Store results
-                    segment_timestamp_str = filename.replace('.csv', '')
-
-                    # Handle different timestamp formats in filenames
-                    try:
-                        # Try format: 2025-07-21_06-29-59 (with dashes)
-                        segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y-%m-%d_%H-%M-%S')
-                    except ValueError:
-                        try:
-                            # Fallback format: 20250721_062959 (without dashes)
-                            segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y%m%d_%H%M%S')
-                        except ValueError:
-                            try:
-                                # Another fallback: segment_2025-07-21_06-29-59
-                                segment_timestamp_str = segment_timestamp_str.replace('segment_', '')
-                                segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y-%m-%d_%H-%M-%S')
-                            except ValueError:
-                                # Final fallback: use current time
-                                print(f"   ⚠️ Could not parse timestamp from filename '{filename}', using current time")
-                                segment_timestamp = datetime.now()
-
-                    # Use the interval end time as the timestamp for output CSV indexing
-                    # This ensures consistent timestamps at 15-minute boundaries (00, 15, 30, 45)
-                    if hasattr(self, 'current_interval_timestamp') and self.current_interval_timestamp:
-                        # Use the end of the current interval (rounded to next 15-minute boundary)
-                        interval_end = self.current_interval_timestamp + timedelta(minutes=15)
-                        output_timestamp = self.round_timestamp_to_next_15min_boundary(interval_end)
-                        print(f"🔧 FFT Output timestamp calculation: {self.current_interval_timestamp} + 15min = {interval_end} -> {output_timestamp}")
-                    else:
-                        # Fallback to rounded segment timestamp if no interval info available
-                        output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
-                        print(f"🔧 FFT Output timestamp fallback: {segment_timestamp} -> {output_timestamp}")
-
-                    if column_name not in fft_results:
-                        fft_results[column_name] = {
-                            'frequency': {},
-                            'amplitude': {}
-                        }
-
-                    fft_results[column_name]['frequency'][output_timestamp] = dominant_freq
-                    fft_results[column_name]['amplitude'][output_timestamp] = dominant_amplitude
-
-                    # Generate plot if requested
-                    if save_plots and MATPLOTLIB_AVAILABLE:
-                        self.save_fft_plot(column_name, freqs_filtered, magnitude_filtered,
-                                         dominant_freq, dominant_amplitude, output_timestamp,
-                                         min_freq, max_freq, mode_code, batch_number)
-
-                except Exception as e:
-                    continue
+                        print(f"❌ Error processing {filename} in parallel: {e}")
+        else:
+            # Sequential processing
+            for filename in files_to_process:
+                out_ts, res = self._process_single_segment_fft(
+                    filename, sampling_rate, mode_cfg, save_plots, 
+                    control, mode_code, batch_number, True
+                )
+                
+                if out_ts and res:
+                    for col, r in res.items():
+                        if col not in fft_results:
+                            fft_results[col] = {'frequency': {}, 'amplitude': {}}
+                        fft_results[col]['frequency'].update(r['frequency'])
+                        fft_results[col]['amplitude'].update(r['amplitude'])
 
         # Save results to CSV files
         if fft_results:
@@ -2390,11 +2249,97 @@ class Process:
                 if mqtt_data:
                     self.publish_to_mqtt(mqtt_data, control, mode_code)
 
-            print(f"✅ FFT analysis completed for {len(files_to_process)} segments")
-            return data  # Return raw data for compatibility
+        return None
+
+    def _process_single_segment_fft(self, filename, sampling_rate, mode_cfg, save_plots, 
+                                    control, mode_code, batch_number, verbose=True):
+        """Helper to process a single segment for FFT analysis."""
+        segment_dir = os.path.join(self.in_dir, "segment")
+        file_path = os.path.join(segment_dir, filename)
+        current_segment_results = {}
+
+        try:
+            data = None
+            try:
+                data = pd.read_csv(file_path, engine="python", on_bad_lines='skip')
+            except Exception:
+                try:
+                    data = pd.read_csv(file_path, engine="python", on_bad_lines='warn')
+                except Exception:
+                    try:
+                        data = pd.read_csv(file_path, engine="python", on_bad_lines='skip', quoting=3)
+                    except Exception as e:
+                        if verbose: print(f"❌ Failed to read {filename}: {e}")
+                        return None, None
+
+            if data is None or data.empty:
+                return None, None
+
+        except Exception as e:
+            if verbose: print(f"❌ Failed to read {filename}: {e}")
+            return None, None
+
+        timestamp_col = self.get_timestamp_column_name(control)
+        if timestamp_col in data.columns:
+            data = data.set_index(timestamp_col)
         else:
-            print("❌ No FFT results to save")
-            return None
+            candidates = ['Timestamp', 'timestamp', 'Time', 'time', 'DateTime', 'datetime', 'Unnamed: 0']
+            for candidate in candidates:
+                if candidate in data.columns:
+                    data = data.set_index(candidate); break
+
+        if len(data) > 0:
+            valid_mask = (data.index != "") & (data.index.notna()) & (data.index.astype(str).str.strip() != "")
+            data = data[valid_mask]
+            try:
+                data.index = pd.to_datetime(data.index, errors='coerce')
+                data = data[data.index.notna()]
+            except Exception:
+                data.index = range(len(data))
+        else:
+            data.index = range(len(data))
+
+        segment_timestamp_str = filename.replace('.csv', '').replace('segment_', '')
+        try:
+            segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y-%m-%d_%H-%M-%S')
+        except ValueError:
+            try:
+                segment_timestamp = datetime.strptime(segment_timestamp_str, '%Y%m%d_%H%M%S')
+            except ValueError:
+                segment_timestamp = datetime.now()
+
+        output_timestamp = self.round_timestamp_to_15min_boundary(segment_timestamp)
+        if verbose: print(f"🔄 Processing FFT segment {filename} -> Output: {output_timestamp}")
+
+        for column_name in data.columns:
+            if column_name == timestamp_col: continue
+            column_data = data[column_name].dropna()
+            if len(column_data) < 10: continue
+
+            min_freq, max_freq = self.get_column_freq_range(column_name, mode_cfg)
+            
+            try:
+                column_data_detrended = column_data - column_data.mean()
+                n = len(column_data_detrended)
+                fft_values = np.fft.fft(column_data_detrended)
+                freqs = np.fft.fftfreq(n, d=1/sampling_rate)[: n//2]
+                magnitude = np.abs(fft_values)[: n//2] / n
+                
+                mask = (freqs >= min_freq) & (freqs <= max_freq)
+                if any(mask):
+                    peak_idx = np.argmax(magnitude[mask])
+                    dominant_freq, dominant_amplitude = freqs[mask][peak_idx], magnitude[mask][peak_idx]
+                    
+                    if column_name not in current_segment_results:
+                        current_segment_results[column_name] = {'frequency': {output_timestamp: dominant_freq}, 'amplitude': {output_timestamp: dominant_amplitude}}
+                    
+                    if save_plots and MATPLOTLIB_AVAILABLE:
+                        self.save_fft_plot(column_name, freqs[mask], magnitude[mask], dominant_freq, dominant_amplitude, 
+                                           output_timestamp, min_freq, max_freq, mode_code, batch_number)
+            except Exception:
+                continue
+                
+        return output_timestamp, current_segment_results
 
     def save_fft_plot(self, column_name, freqs, magnitude, dominant_freq, dominant_amplitude,
                      segment_timestamp, min_freq, max_freq, mode_code=None, batch_number=None):
@@ -2553,32 +2498,28 @@ class Process:
                     # This allows preserving data from segments that might not be reprocessed in this run (though reprocess_all implies all)
                     # and ensures safer operation.
 
-                    # Process all existing segments
-                    for segment_file in all_segments:
-                        segment_path = os.path.join(segment_dir, segment_file)
-                        print(f"   🔄 Reprocessing segment: {segment_file}")
+                    print(f"🔄 REPROCESS_ALL mode: Batch processing {len(all_segments)} existing segment files")
 
-                        for mode_code in modes_to_process:
-                            mode_cfg = control.get("mode", {}).get(mode_code)
-                            if not mode_cfg:
-                                print(f"Skipping mode {mode_code}: no config found in control.json")
-                                continue
+                    for mode_code in modes_to_process:
+                        mode_cfg = control.get("mode", {}).get(mode_code)
+                        if not mode_cfg:
+                            print(f"Skipping mode {mode_code}: no config found in control.json")
+                            continue
 
-                            output_a = f"output_a_{mode_code}.csv"
-                            output_f = f"output_f_{mode_code}.csv"
+                        output_a = f"output_a_{mode_code}.csv"
+                        output_f = f"output_f_{mode_code}.csv"
 
-                            print(f"=== Reprocessing mode {mode_code} on segment {segment_file} ===")
-                            df_raw, reports = self.psd_fft(
-                                mode_cfg=mode_cfg,
-                                output_a=output_a,
-                                output_f=output_f,
-                                save_plots=control.get("save_plots", False),
-                                reprocess_all=True,
-                                control=control,
-                                mode_code=mode_code,
-                                batch_number=batch_number,
-                                specific_segment=segment_file
-                            )
+                        print(f"=== Reprocessing mode {mode_code} (All Segments) ===")
+                        df_raw, reports = self.psd_fft(
+                            mode_cfg=mode_cfg,
+                            output_a=output_a,
+                            output_f=output_f,
+                            save_plots=control.get("save_plots", False),
+                            reprocess_all=True,
+                            control=control,
+                            mode_code=mode_code,
+                            batch_number=batch_number
+                        )
                 else:
                     print(f"ℹ️ No existing segments found for reprocessing")
                     return "no_data"
