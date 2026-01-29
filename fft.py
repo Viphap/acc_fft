@@ -6,7 +6,11 @@ import glob
 import threading
 import time
 import argparse
+import concurrent.futures
+import multiprocessing
 
+import matplotlib
+matplotlib.use('Agg')  # Set non-interactive backend for thread/process safety
 import matplotlib.pyplot as plt
 import numpy as np
 import paho.mqtt.client as mqtt
@@ -966,6 +970,146 @@ class FFT:
             print(f"   ❌ Error appending segment results to CSV: {e}")
             return False
 
+    def _process_single_segment_data(self, filename, sampling_rate, mode_config, freq_min, freq_max, save_plots, attention_list, skip_dc=False, verbose=False):
+        """Helper to process a single segment file and return results."""
+        file_path = os.path.join(self.segment_dir, filename)
+        
+        try:
+            data = pd.read_csv(file_path)
+        except Exception as e:
+            if verbose: print(f"❌ Failed to read {filename}: {e}")
+            return None, None, None
+        
+        if data.shape[1] < 2:
+            if verbose: print(f"⚠️ File {filename} has too few columns, skipping.")
+            return None, None, None
+        
+        # Set the first column as index
+        data.set_index(data.columns[0], inplace=True)
+        
+        # Extract timestamp from filename
+        timestamp_str = filename.replace(".csv", "")
+        try:
+            timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S") + timedelta(hours=0, minutes=15, seconds=0)
+            timestamp = self._round_timestamp_to_15min(timestamp)
+        except:
+            try:
+                start_time_str = timestamp_str.split("_")[0:2]
+                timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S") + timedelta(hours=0, minutes=15, seconds=0)
+                timestamp = self._round_timestamp_to_15min(timestamp)
+            except:
+                timestamp = datetime.now()
+        
+        segment_freq_data = {}
+        segment_amp_data = {}
+        
+        for column in data.columns:
+            numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
+            numeric_signal = numeric_signal[(numeric_signal >= 4.0) & (numeric_signal <= 20.0)]
+
+            if len(numeric_signal) == 0:
+                continue
+            
+            c_freq_min = freq_min
+            c_freq_max = freq_max
+            
+            if mode_config:
+                for pattern, range_vals in mode_config.items():
+                    if pattern in column:
+                        try:
+                            c_freq_min = float(range_vals[0])
+                            c_freq_max = float(range_vals[1])
+                            if verbose: print(f"   🔍 Pattern match '{pattern}' for {column}: using range {c_freq_min}-{c_freq_max} Hz")
+                        except:
+                            pass
+                        break
+
+            use_psd = False
+            if attention_list:
+                for p in attention_list:
+                    if p.lower() in column.lower():
+                        use_psd = True
+                        if verbose: print(f"   🎯 Pattern match '{p}' in attention_list for {column}: using PSD")
+                        break
+
+            max_frequency = 0.0
+            max_amplitude = 0.0
+            current_skip_dc = False
+
+            if use_psd:
+                max_frequency, max_amplitude = self._compute_psd(
+                    sampling_rate, numeric_signal, 
+                    c_freq_min if c_freq_min is not None else 0.1, 
+                    c_freq_max if c_freq_max is not None else sampling_rate/2,
+                    filename, column, save_plots
+                )
+                
+                if max_frequency == 0.0:
+                    if verbose: print(f"   ⚠️ PSD failed for {column}, falling back to FFT and skipping DC")
+                    current_skip_dc = True
+                    method_used = "FFT (Fallback)"
+                else:
+                    method_used = "PSD"
+                    current_skip_dc = False
+            else:
+                current_skip_dc = False
+                method_used = "FFT"
+
+            if method_used.startswith("FFT") or max_frequency == 0.0:
+                signal = numeric_signal.values
+                detrended_signal = detrend(signal)
+                n = len(detrended_signal)
+                fft_result = np.fft.fft(detrended_signal)
+                freq = np.fft.fftfreq(n, d=1 / sampling_rate)
+                amplitudes = np.abs(fft_result) / n
+                
+                f_view = freq[1:] if current_skip_dc else freq
+                a_view = amplitudes[1:] if current_skip_dc else amplitudes
+                
+                if c_freq_min is not None and c_freq_max is not None:
+                    mask = (f_view >= c_freq_min) & (f_view <= c_freq_max)
+                    filtered_freq = f_view[mask]
+                    filtered_amplitudes = a_view[mask]
+                else:
+                    filtered_freq = f_view
+                    filtered_amplitudes = a_view
+                
+                if len(filtered_amplitudes) > 0:
+                    max_amplitude_idx = np.argmax(filtered_amplitudes)
+                    max_frequency = filtered_freq[max_amplitude_idx]
+                    max_amplitude = filtered_amplitudes[max_amplitude_idx]
+                
+                if save_plots and not use_psd:
+                    plots_dir = os.path.join(self.output_dir, "plots")
+                    os.makedirs(plots_dir, exist_ok=True)
+                    plot_filename = filename.replace(".csv", "").replace(" ", "_").replace(":", "-")
+                    plot_path = os.path.join(plots_dir, f"freq_amp_{plot_filename}_{column}.png")
+                    
+                    plt.figure(figsize=(12, 8))
+                    plt.plot(f_view, a_view, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
+                    if c_freq_min is not None and c_freq_max is not None:
+                        mask = (f_view >= c_freq_min) & (f_view <= c_freq_max)
+                        plt.plot(f_view[mask], a_view[mask], "b-", linewidth=3, alpha=0.8)
+                        plt.axvline(x=c_freq_min, color='blue', linestyle=':')
+                        plt.axvline(x=c_freq_max, color='blue', linestyle=':')
+                        plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5)
+                    else:
+                        plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5)
+                    
+                    plt.xlabel("Frequency (Hz)")
+                    plt.ylabel("Amplitude")
+                    plt.title(f"FFT Analysis: {column} - {plot_filename}")
+                    plt.legend()
+                    plt.grid(True, alpha=0.3)
+                    plt.tight_layout()
+                    plt.savefig(plot_path, dpi=100, bbox_inches="tight") # Optimized DPI for speed
+                    plt.close()
+            
+            segment_freq_data[column + "_freq"] = max_frequency
+            segment_amp_data[column + "_amp"] = max_amplitude
+            
+        return timestamp, segment_freq_data, segment_amp_data
+
     def compute_fft(
         self,
         sampling_rate=100,
@@ -1010,14 +1154,7 @@ class FFT:
             # Process all files
             files_to_process = all_csv_files
             print(f"Processing all {len(files_to_process)} segment files (reprocess_all=True)")
-            
-            # Clear existing output files when reprocessing all
-            if os.path.exists(output_f):
-                os.remove(output_f)
-                print(f"   🗑️ Cleared existing frequency output file: {output_f}")
-            if os.path.exists(output_a):
-                os.remove(output_a)
-                print(f"   🗑️ Cleared existing amplitude output file: {output_a}")
+            # No longer clearing existing output files; results will be merged/updated
         else:
             # Process all segments created in this run if available (batches)
             if getattr(self, 'segments_created_in_last_run', None):
@@ -1032,225 +1169,103 @@ class FFT:
                 files_to_process = [all_csv_files[-1]]
                 print(f"Processing only the latest segment file: {files_to_process[0]}")
 
-        # Process each CSV file and append results immediately
+        # Process each CSV file
         print(f"Processing {len(files_to_process)} segment file(s) for FFT analysis...")
         
-        for filename in files_to_process:
-            file_path = os.path.join(self.segment_dir, filename)
-            print(f"Processing file: {filename}")
-            
-            try:
-                data = pd.read_csv(file_path)
-            except Exception as e:
-                print(f"❌ Failed to read {filename}: {e}")
-                continue
-            
-            # Set the first column as index (timestamp)
-            if data.shape[1] < 2:
-                print(f"⚠️ File {filename} has too few columns, skipping.")
-                continue
-            
-            # Set the first column as index
-            data.set_index(data.columns[0], inplace=True)
-            
-            # Extract timestamp from filename for indexing
-            timestamp_str = filename.replace(".csv", "")
-            try:
-                # Parse the timestamp from segment filename (new format: YYYY-MM-DD_HH-MM-SS)
-                timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S") + timedelta(hours=0, minutes=15, seconds=0)
-                # Round to 15-minute interval
-                timestamp = self._round_timestamp_to_15min(timestamp)
-            except:
-                # Fallback to old format if new format fails
-                try:
-                    start_time_str = timestamp_str.split("_")[0:2]  # YYYYMMDD_HHMMSS
-                    timestamp = datetime.strptime("_".join(start_time_str), "%Y%m%d_%H%M%S") + timedelta(hours=0, minutes=15, seconds=0)
-                    timestamp = self._round_timestamp_to_15min(timestamp)
-                except:
-                    timestamp = datetime.now()  # Final fallback
-            
-            # Process each column and collect results for this segment
-            valid_column_count = 0
-            segment_freq_data = {}
-            segment_amp_data = {}
-            
-            for column in data.columns:
-                numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
-                numeric_signal = numeric_signal[(numeric_signal >= 4.0) & (numeric_signal <= 20.0)]
-
-                if len(numeric_signal) == 0:
-                    print(f"   ⛔ Skipping column '{column}' (no valid numeric data).")
-                    continue
-                
-                # Determine frequency range for this column
-                c_freq_min = freq_min
-                c_freq_max = freq_max
-                
-                # If mode_config is provided, check for pattern matches in column name
-                if mode_config:
-                    for pattern, range_vals in mode_config.items():
-                        if pattern in column:
-                            try:
-                                c_freq_min = float(range_vals[0])
-                                c_freq_max = float(range_vals[1])
-                                print(f"   🔍 Pattern match '{pattern}' for {column}: using range {c_freq_min}-{c_freq_max} Hz")
-                            except (ValueError, TypeError, IndexError) as e:
-                                print(f"   ⚠️ Invalid range for pattern '{pattern}': {e}. Using defaults.")
-                            break
-
-                # Determine if we should use PSD or FFT based on attention_list
-                use_psd = False
-                if attention_list:
-                    for p in attention_list:
-                        if p.lower() in column.lower():
-                            use_psd = True
-                            print(f"   🎯 Pattern match '{p}' in attention_list for {column}: using PSD")
-                            break
-
-                # Processing Logic:
-                # 1. If use_psd: try PSD. If result is 0.0 (fail), fallback to FFT with skip_dc=True
-                # 2. If not use_psd: use FFT with skip_dc=False (keep existing strategy)
-                
-                method_used = "NONE"
-                max_frequency = 0.0 # Initialize
-                max_amplitude = 0.0 # Initialize
-                current_skip_dc = False # Initialize for FFT logic
-
-                if use_psd:
-                    # Attempt PSD
-                    max_frequency, max_amplitude = self._compute_psd(
-                        sampling_rate, numeric_signal, 
-                        c_freq_min if c_freq_min is not None else 0.1, 
-                        c_freq_max if c_freq_max is not None else sampling_rate/2,
-                        filename, column, save_plots
-                    )
-                    
-                    if max_frequency == 0.0:
-                        print(f"   ⚠️ PSD failed for {column}, falling back to FFT and skipping DC")
-                        current_skip_dc = True
-                        method_used = "FFT (Fallback)"
-                    else:
-                        method_used = "PSD"
-                        current_skip_dc = False # Not used for PSD result anyway
-                else:
-                    # Non-attention columns: use FFT, no DC skip
-                    current_skip_dc = False
-                    method_used = "FFT"
-
-                if method_used.startswith("FFT"):
-                    # Use FFT Logic
-                    signal = numeric_signal.values
-                    detrended_signal = signal - np.mean(signal)
-                    
-                    n = len(detrended_signal)
-                    fft_result = np.fft.fft(detrended_signal)
-                    freq = np.fft.fftfreq(n, d=1 / sampling_rate)
-                    
-                    amplitudes = np.abs(fft_result) / n
-                    
-                    if current_skip_dc:
-                        freq_no_dc = freq[1:]
-                        amplitudes_no_dc = amplitudes[1:]
-                    else:
-                        freq_no_dc = freq
-                        amplitudes_no_dc = amplitudes
-                    
-                    # Filter frequencies and corresponding amplitudes if ranges are defined
-                    if c_freq_min is not None and c_freq_max is not None:
-                        mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
-                        filtered_freq = freq_no_dc[mask]
-                        filtered_amplitudes = amplitudes_no_dc[mask]
-                        print(f"   🔍 Mode filtering for {column} ({method_used}): {c_freq_min}-{c_freq_max} Hz, found {len(filtered_freq)} frequencies")
-                    else:
-                        # No filtering
-                        filtered_freq = freq_no_dc
-                        filtered_amplitudes = amplitudes_no_dc
-                        print(f"   🔍 No filtering for {column} ({method_used}): using full spectrum ({len(filtered_freq)} frequencies)")
-                    
-                    # Find the maximum amplitude and its corresponding frequency in the filtered range
-                    if len(filtered_amplitudes) > 0:
-                        max_amplitude_idx = np.argmax(filtered_amplitudes)
-                        max_frequency = filtered_freq[max_amplitude_idx]
-                        max_amplitude = filtered_amplitudes[max_amplitude_idx]
-                        print(f"   📍 Peak found for {column} ({method_used}): {max_frequency:.3f} Hz, Amp: {max_amplitude:.6f}")
-                    else:
-                        print(f"   ⚠️ No valid frequencies found for {column} in range {c_freq_min}-{c_freq_max} Hz")
-                        max_frequency = 0
-                        max_amplitude = 0
-                    
-                    # Create and save frequency vs amplitude plot if requested
-                    if save_plots:
-                        # Create plots directory if it doesn't exist (in output directory)
-                        plots_dir = os.path.join(self.output_dir, "plots")
-                        os.makedirs(plots_dir, exist_ok=True)
-                        
-                        # Create plot filename (remove .csv extension and clean up)
-                        plot_filename = (
-                            filename.replace(".csv", "").replace(" ", "_").replace(":", "-")
-                        )
-                        plot_path = os.path.join(
-                            plots_dir, f"freq_amp_{plot_filename}_{column}.png"
-                        )
-                        
-                        # Create frequency vs amplitude plot showing filtered range and peaks
-                        plt.figure(figsize=(12, 8))
-                        
-                        # Find overall segment peak (from entire spectrum)
-                        overall_peak_idx = np.argmax(amplitudes_no_dc)
-                        overall_peak_freq = freq_no_dc[overall_peak_idx]
-                        overall_peak_amp = amplitudes_no_dc[overall_peak_idx]
-                        
-                        # Plot complete frequency spectrum (visible gray background)
-                        plt.plot(freq_no_dc, amplitudes_no_dc, color="gray", linewidth=1.5, alpha=0.8, label="Full Spectrum")
-                        
-                        # Highlight the frequency range for this mode
-                        if c_freq_min is not None and c_freq_max is not None:
-                            # Show filtered range prominently
-                            mask = (freq_no_dc >= c_freq_min) & (freq_no_dc <= c_freq_max)
-                            plt.plot(freq_no_dc[mask], amplitudes_no_dc[mask], "b-", linewidth=3, alpha=0.8, 
-                                    label=f"Mode Range ({c_freq_min}-{c_freq_max} Hz)")
-                            plt.scatter(freq_no_dc[mask], amplitudes_no_dc[mask], c="blue", s=30, alpha=0.8)
-                            
-                            # Add vertical lines to show the filter boundaries
-                            plt.axvline(x=c_freq_min, color='blue', linestyle=':', linewidth=1, alpha=0.7, label=f'Range: {c_freq_min}-{c_freq_max} Hz')
-                            plt.axvline(x=c_freq_max, color='blue', linestyle=':', linewidth=1, alpha=0.7)
-                            
-                            # Highlight the peak within the filtered range
-                            plt.scatter(max_frequency, max_amplitude, c="red", s=100, zorder=5, 
-                                      label=f'Peak: {max_frequency:.3f} Hz, {max_amplitude:.6f}')
-                        else:
-                            # For non-filtered columns, just highlight the overall peak
-                            plt.scatter(overall_peak_freq, overall_peak_amp, c="red", s=100, zorder=5, 
-                                      label=f'Peak: {overall_peak_freq:.3f} Hz, {overall_peak_amp:.6f}')
-                        
-                        plt.xlabel("Frequency (Hz)")
-                        plt.ylabel("Amplitude")
-                        plt.title(f"FFT Analysis: {column} - {plot_filename}")
-                        plt.legend()
-                        plt.grid(True, alpha=0.3)
-                        plt.tight_layout()
-                        plt.savefig(plot_path, dpi=300, bbox_inches="tight")
-                        plt.close()
-                        print(f"   📊 Saved plot: {plot_path}")
-                
-                segment_freq_data[column + "_freq"] = max_frequency
-                segment_amp_data[column + "_amp"] = max_amplitude
-                valid_column_count += 1
-                
-                
-            print(f"✅ Processed {valid_column_count} valid columns from {filename}")
-            
-            # Immediately append this segment's results to the output CSVs
-            if segment_freq_data or segment_amp_data:
-                data_appended = self._append_segment_results_to_csv(segment_freq_data, segment_amp_data, timestamp, output_f, output_a)
-                if data_appended:
-                    print(f"   ✅ Data for {filename} handled successfully (new or updated)")
-                else:
-                    print(f"   ❌ Failed to handle data for {filename}")
-            else:
-                print(f"   ⚠️ No valid data to append for {filename}")
+        all_new_results = []
         
-        # Return summary of what was processed
+        # Branch between parallel and sequential processing
+        # Use parallel processing ONLY if reprocess_all is True and there are enough files
+        if reprocess_all and len(files_to_process) > 4:
+            num_workers = min(multiprocessing.cpu_count(), len(files_to_process))
+            print(f"🚀 Using {num_workers} workers for parallel FFT processing...")
+            
+            with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers) as executor:
+                # Create future tasks
+                futures = {
+                    executor.submit(
+                        self._process_single_segment_data, 
+                        filename, sampling_rate, mode_config, freq_min, freq_max, 
+                        save_plots, attention_list, skip_dc, False # verbose=False for parallel
+                    ): filename for filename in files_to_process
+                }
+                
+                # Collect results as they complete
+                for i, future in enumerate(concurrent.futures.as_completed(futures)):
+                    filename = futures[future]
+                    try:
+                        timestamp, f_data, a_data = future.result()
+                        if timestamp and (f_data or a_data):
+                            all_new_results.append((timestamp, f_data, a_data))
+                        
+                        # Print progress every 10% or at the end
+                        if (i + 1) % max(1, len(files_to_process) // 10) == 0 or (i + 1) == len(files_to_process):
+                            print(f"📊 Progress: {i + 1}/{len(files_to_process)} segments processed ({(i+1)/len(files_to_process)*100:.1f}%)")
+                    except Exception as e:
+                        print(f"❌ Error processing {filename} in parallel: {e}")
+        
+        else:
+            # Sequential processing (standard mode or very few files)
+            for filename in files_to_process:
+                print(f"Processing file: {filename}")
+                timestamp, f_data, a_data = self._process_single_segment_data(
+                    filename, sampling_rate, mode_config, freq_min, freq_max, 
+                    save_plots, attention_list, skip_dc, True # verbose=True for sequential
+                )
+                
+                if timestamp and (f_data or a_data):
+                    all_new_results.append((timestamp, f_data, a_data))
+                    print(f"   ✅ Processed {filename}")
+                else:
+                    print(f"   ⚠️ Skipping result for {filename} due to errors or no data.")
+
+        # Batch save results
+        if all_new_results:
+            print(f"💾 Saving {len(all_new_results)} results to CSV files...")
+            # Sort by timestamp
+            all_new_results.sort(key=lambda x: x[0])
+            
+            # If reprocess_all, we already cleared and can just write new
+            # If not reprocess_all, we should append efficiently
+            if reprocess_all:
+                # Optimized batch save for reprocess_all: Merge with existing data if present
+                f_rows = [pd.DataFrame([r[1]], index=[r[0]]) for r in all_new_results if r[1]]
+                a_rows = [pd.DataFrame([r[2]], index=[r[0]]) for r in all_new_results if r[2]]
+                
+                if f_rows:
+                    new_df_f = pd.concat(f_rows)
+                    if os.path.exists(output_f):
+                        existing_df_f = pd.read_csv(output_f, index_col=0)
+                        existing_df_f.index = pd.to_datetime(existing_df_f.index)
+                        df_f = pd.concat([existing_df_f, new_df_f], axis=0)
+                        df_f = df_f[~df_f.index.duplicated(keep='last')].sort_index()
+                    else:
+                        df_f = new_df_f
+                    
+                    df_f.index.name = "Timestamp"
+                    df_f.index = df_f.index.strftime('%Y-%m-%d %H:%M:%S')
+                    df_f.to_csv(output_f)
+                    print(f"   ✅ Saved/Updated {len(df_f)} frequency records in {output_f}")
+                
+                if a_rows:
+                    new_df_a = pd.concat(a_rows)
+                    if os.path.exists(output_a):
+                        existing_df_a = pd.read_csv(output_a, index_col=0)
+                        existing_df_a.index = pd.to_datetime(existing_df_a.index)
+                        df_a = pd.concat([existing_df_a, new_df_a], axis=0)
+                        df_a = df_a[~df_a.index.duplicated(keep='last')].sort_index()
+                    else:
+                        df_a = new_df_a
+                        
+                    df_a.index.name = "Timestamp"
+                    df_a.index = df_a.index.strftime('%Y-%m-%d %H:%M:%S')
+                    df_a.to_csv(output_a)
+                    print(f"   ✅ Saved/Updated {len(df_a)} amplitude records in {output_a}")
+            else:
+                # Sequential mode/incremental append
+                for ts, f_data, a_data in all_new_results:
+                    self._append_segment_results_to_csv(f_data, a_data, ts, output_f, output_a)
+        
         return True
 
     def apply_timestamp_trend_fitting(self, output_a, output_f):
