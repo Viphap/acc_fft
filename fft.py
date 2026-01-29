@@ -1044,9 +1044,14 @@ class FFT:
                 fft_result = np.fft.fft(detrended_signal)
                 freq = np.fft.fftfreq(n, d=1 / sampling_rate)
                 amplitudes = np.abs(fft_result) / n
+
+                # Keep positive frequencies
+                pos_mask = freq >= 0
+                freq_pos = freq[pos_mask]
+                amplitudes_pos = amplitudes[pos_mask]
                 
-                f_view = freq[1:] if current_skip_dc else freq
-                a_view = amplitudes[1:] if current_skip_dc else amplitudes
+                f_view = freq_pos[1:] if current_skip_dc else freq_pos
+                a_view = amplitudes_pos[1:] if current_skip_dc else amplitudes_pos
                 
                 if c_freq_min is not None and c_freq_max is not None:
                     mask = (f_view >= c_freq_min) & (f_view <= c_freq_max)
