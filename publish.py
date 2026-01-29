@@ -218,7 +218,7 @@ class Publisher:
                 # if record_timestamp is string, convert it
                 if isinstance(record_timestamp, str):
                     try:
-                        ts_dt = pd.to_datetime(record_timestamp)
+                        ts_dt = pd.to_datetime(record_timestamp) - timedelta(hours=7)
                     except:
                         pass
                 
