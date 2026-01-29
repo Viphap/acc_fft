@@ -1056,7 +1056,7 @@ class FFT:
 
             if method_used.startswith("FFT") or max_frequency == 0.0:
                 signal = numeric_signal.values
-                detrended_signal = detrend(signal)
+                detrended_signal = signal - np.mean(signal)
                 n = len(detrended_signal)
                 fft_result = np.fft.fft(detrended_signal)
                 freq = np.fft.fftfreq(n, d=1 / sampling_rate)
