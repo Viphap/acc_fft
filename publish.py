@@ -218,7 +218,7 @@ class Publisher:
                 # if record_timestamp is string, convert it
                 if isinstance(record_timestamp, str):
                     try:
-                        ts_dt = pd.to_datetime(record_timestamp) - timedelta(hours=7)
+                        ts_dt = pd.to_datetime(record_timestamp)
                     except:
                         pass
                 
@@ -229,10 +229,10 @@ class Publisher:
                 # I will follow process.py logic exactly: record_timestamp is used for ts (millis).
                 
                 if isinstance(ts_dt, pd.Timestamp) or isinstance(ts_dt, datetime):
-                     ts_int = int(ts_dt.timestamp() * 1000)
+                     ts_int = int((ts_dt - timedelta(hours=7)).timestamp() * 1000)
                 else:
                      # Fallback
-                     ts_int = int(time.time() * 1000)
+                     ts_int = int((time.time() - timedelta(hours=7)).timestamp() * 1000)
 
                 mqtt_data = {
                     "ts": ts_int,
