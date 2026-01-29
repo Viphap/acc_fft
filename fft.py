@@ -1005,7 +1005,6 @@ class FFT:
         
         for column in data.columns:
             numeric_signal = pd.to_numeric(data[column], errors="coerce").dropna()
-            numeric_signal = numeric_signal[(numeric_signal >= 4.0) & (numeric_signal <= 20.0)]
 
             if len(numeric_signal) == 0:
                 continue
