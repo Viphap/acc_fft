@@ -17,6 +17,10 @@ import paho.mqtt.client as mqtt
 import pandas as pd
 from scipy.interpolate import UnivariateSpline
 from scipy.signal import welch, find_peaks, butter, filtfilt, detrend
+try:
+    from scipy.integrate import trapezoid
+except ImportError:
+    from numpy import trapz as trapezoid
 
 os.environ["ACC_PROJECT_DIR"] = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 
@@ -815,103 +819,82 @@ class FFT:
             print(f"   ⚠️ Failed to save PSD plot for {column_name}: {e}")
 
     def _compute_psd(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, save_plots=True):
-        """Compute PSD analysis using Welch method."""
+        """
+        Compute Spectral Energy using the user-defined strategy.
+        Returns (dominant_frequency, spectral_energy).
+        """
         try:
-            sig_raw = column_data.to_numpy(dtype=float)
+            # Prepare signal
+            sig = column_data.to_numpy(dtype=float)
             
-            # --- BƯỚC 1: PRE-PROCESSING (Detrend & Bandpass) ---
-            lowcut = 0.2
-            highcut = 20.0
-            sig_detrended = detrend(sig_raw)
-            nyq = 0.5 * sampling_rate
+            # --- User Requested Logic Start ---
+            # def calculate_spectral_energy(sig, fs, f_range):
+            #     sig_clean = signal.detrend(sig)
+            #     f, psd = signal.welch(sig_clean, fs, nperseg=fs*20)
+            #     mask = (f >= f_range[0]) & (f <= f_range[1])
+            #     if not any(mask): return 0
+            #     return trapezoid(psd[mask], f[mask])
             
-            # Ensure filtering frequencies are valid
-            actual_lowcut = max(0.01, lowcut)
-            actual_highcut = min(highcut, nyq * 0.95)
+            sig_clean = detrend(sig)
+            # nperseg = fs * 20. Ensure it doesn't exceed signal length, though user asked for fs*20.
+            # If signal is shorter than fs*20 (20 seconds), welch handles it (warns/truncates segments), 
+            # but usually nperseg <= len(sig) is respected.
+            target_nperseg = int(sampling_rate * 20)
+            if len(sig_clean) < target_nperseg:
+                target_nperseg = len(sig_clean)
+                
+            f, psd = welch(sig_clean, fs=sampling_rate, nperseg=target_nperseg)
             
-            # Filter if possible
-            if len(sig_detrended) > 31: # Minimum length for filtfilt with butter(4)
-                b, a = butter(4, [actual_lowcut/nyq, actual_highcut/nyq], btype='band')
-                sig_clean = filtfilt(b, a, sig_detrended)
-            else:
-                sig_clean = sig_detrended
-
-            # --- BƯỚC 2: TÍNH VSI (Vibration Severity Index - RMS Velocity) ---
-            n = len(sig_clean)
-            freqs_fft = np.fft.rfftfreq(n, d=1/sampling_rate)
-            fft_vals = np.fft.rfft(sig_clean)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                vel_fft = fft_vals / (2j * np.pi * freqs_fft)
-            vel_fft[0] = 0
-            vel_sig = np.fft.irfft(vel_fft, n=n) * 1000 # To mm/s
-            vsi_rms = np.sqrt(np.mean(vel_sig**2))
-
-            # --- BƯỚC 3: PSD via Welch ---
-            # 20s segments for high resolution
-            nperseg = min(int(sampling_rate * 20), len(sig_clean))
-            f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
-                           window="hann", scaling="density")
-
-            # Use min_freq from argument and fixed highcut for PSD analysis range
-            valid = (f >= min_freq) & (f <= actual_highcut)
-            f_v = f[valid]
-            Pxx_v = Pxx[valid]
-
-            if len(f_v) == 0:
+            mask = (f >= min_freq) & (f <= max_freq)
+            if not any(mask):
                 return 0.0, 0.0
-
-            # --- BƯỚC 4: Peak Detection ---
-            noise_floor = np.median(Pxx_v)
-            pidx, _ = find_peaks(
-                Pxx_v,
-                prominence=noise_floor * 0.5, 
-                height=np.max(Pxx_v) * 0.01
-            )
-
-            # --- BƯỚC 5: Compute SNR & Filter Peaks ---
-            snr_threshold_db = 5.0 # default threshold
-            peaks = []
-            for i in pidx:
-                current_f = f_v[i]
-                mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
-                local_noise = np.median(Pxx_v[mask_noise])
-                if local_noise > 0:
-                    snr_db = 10 * np.log10(Pxx_v[i] / local_noise)
-                    if snr_db >= snr_threshold_db:
-                        peaks.append((current_f, Pxx_v[i], snr_db))
-
-            # --- BƯỚC 6: Selection Logic ---
-            chosen_peak = None
-            peaks.sort(key=lambda x: x[0])  # Sort by frequency
-
-            if peaks:
-                # 1. HL_var3 and SK5
-                if any(k in column_name for k in ['HL_var3', 'SK5']):
-                    chosen_peak = peaks[0] 
-                # 2. TT (Tower)
-                elif any(k in column_name for k in ['TT']): 
-                    chosen_peak = peaks[0]
-                # 3. Main Girder / SC
-                else:
-                    if len(peaks) >= 3:
-                        chosen_peak = peaks[2] # Mode 3
-                    else:
-                        chosen_peak = peaks[0]
-            
-            if chosen_peak:
-                chosen_freq = float(chosen_peak[0])
-                chosen_amp = float(chosen_peak[1])
                 
-                if save_plots:
-                    self._save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, min_freq, actual_highcut, vsi_rms)
-                
-                print(f"   🎯 PSD Peak for {column_name}: {chosen_freq:.3f} Hz (VSI: {vsi_rms:.3f} mm/s)")
-                return chosen_freq, chosen_amp
+            spectral_energy = trapezoid(psd[mask], f[mask])
+            # --- User Requested Logic End ---
             
-            return 0.0, 0.0
+            # Identify dominant frequency in the band for tracking purposes
+            # (The user function only returns energy, but we need freq for the output structure)
+            peak_idx = np.argmax(psd[mask])
+            dominant_freq = f[mask][peak_idx]
+            
+            # Debug/Logging
+            # print(f"   🎯 spectral_energy for {column_name}: {spectral_energy:.6f} (Dom Freq: {dominant_freq:.3f} Hz)")
+            
+            if save_plots:
+                 # Minimal plot to visualize the energy
+                 try:
+                     self._save_psd_plot_simple(column_name, f, psd, mask, dominant_freq, spectral_energy, filename)
+                 except Exception:
+                     pass
+
+            return dominant_freq, spectral_energy
+
         except Exception as e:
-            print(f"   ⚠️ PSD computation failed for {column_name}: {e}")
+            print(f"   ⚠️ Spectral Energy computation failed for {column_name}: {e}")
             return 0.0, 0.0
+
+    def _save_psd_plot_simple(self, column_name, f, psd, mask, dom_freq, energy, filename):
+        """Save a simple PSD plot visualization."""
+        plots_dir = os.path.join(self.output_dir, "plots")
+        os.makedirs(plots_dir, exist_ok=True)
+        timestamp_str = filename.replace('.csv', '').replace(' ', '_').replace(':', '-')
+        out_name = f"psd_{column_name}_{timestamp_str}.png"
+        filepath = os.path.join(plots_dir, out_name)
+        
+        plt.figure(figsize=(10, 5))
+        plt.semilogy(f, psd, color='black', alpha=0.7, label='PSD')
+        # Highlight the integration band
+        plt.fill_between(f[mask], psd[mask], alpha=0.3, color='orange', label=f'Energy: {energy:.2e}')
+        plt.scatter(dom_freq, psd[mask][np.argmax(psd[mask])], color='red', zorder=5, label=f'Peak: {dom_freq:.2f}Hz')
+        
+        plt.title(f"Spectral Energy: {column_name}\nE={energy:.4e} | Time: {timestamp_str}")
+        plt.xlabel("Frequency (Hz)")
+        plt.ylabel("PSD")
+        plt.grid(True, which='both', alpha=0.3)
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(filepath, dpi=100)
+        plt.close()
 
     def _append_segment_results_to_csv(self, segment_freq_data, segment_amp_data, timestamp, output_f, output_a):
         """Append a single segment's FFT results to the output CSV files immediately."""
