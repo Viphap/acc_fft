@@ -1832,8 +1832,71 @@ class Process:
             return None, []
 
         if reprocess_all:
-            files_to_process = all_csv_files
-            print(f"Processing all {len(files_to_process)} segment files (reprocess_all=True)")
+            # Check for reprocess_time_range in control
+            start_dt = None
+            end_dt = None
+            
+            if control and "reprocess_time_range" in control:
+                try:
+                    range_cfg = control["reprocess_time_range"]
+                    if range_cfg.get("start"):
+                        start_dt = datetime.strptime(range_cfg["start"], "%Y-%m-%d %H:%M:%S")
+                    if range_cfg.get("end"):
+                        end_dt = datetime.strptime(range_cfg["end"], "%Y-%m-%d %H:%M:%S")
+                except Exception as e:
+                    print(f"⚠️ Error parsing reprocess_time_range: {e}")
+
+            if start_dt or end_dt:
+                print(f"🔍 Filtering files by range: {start_dt if start_dt else 'Start'} to {end_dt if end_dt else 'End'}")
+                files_to_process = []
+                for f in all_csv_files:
+                    try:
+                        f_dt = self.extract_timestamp_for_sorting(f)
+                        if f_dt == datetime.min:
+                            continue
+                            
+                        if start_dt and f_dt < start_dt:
+                            continue
+                        if end_dt and f_dt > end_dt:
+                            continue
+                        
+                        files_to_process.append(f)
+                    except Exception:
+                        continue
+                print(f"   found {len(files_to_process)} files in range (out of {len(all_csv_files)})")
+                
+                # --- Pre-clean output CSV files: Remove data WITHIN the range ---
+                if os.path.exists(output_f) or os.path.exists(output_a):
+                    print("🧹 Cleaning output CSVs for reprocess range...")
+                    for out_file in [output_f, output_a]:
+                        if os.path.exists(out_file):
+                            try:
+                                df_exist = pd.read_csv(out_file, index_col=0)
+                                df_exist.index = pd.to_datetime(df_exist.index)
+                                orig_len = len(df_exist)
+                                
+                                # Logic to DELETE data within the reprocess range (Keep data OUTSIDE)
+                                mask_drop = pd.Series(False, index=df_exist.index)
+                                
+                                if start_dt and end_dt:
+                                    mask_drop = (df_exist.index >= start_dt) & (df_exist.index <= end_dt)
+                                elif start_dt:
+                                    mask_drop = (df_exist.index >= start_dt)
+                                elif end_dt:
+                                    mask_drop = (df_exist.index <= end_dt)
+                                    
+                                df_exist = df_exist[~mask_drop]
+                                    
+                                new_len = len(df_exist)
+                                if new_len < orig_len:
+                                    df_exist.index = df_exist.index.strftime('%Y-%m-%d %H:%M:%S')
+                                    df_exist.to_csv(out_file)
+                                    print(f"   Deleted {orig_len - new_len} rows from {os.path.basename(out_file)} within range.")
+                            except Exception as e:
+                                print(f"   ⚠️ Error cleaning {os.path.basename(out_file)}: {e}")
+            else:
+                files_to_process = all_csv_files
+                print(f"Processing all {len(files_to_process)} segment files (reprocess_all=True)")
         elif specific_segment:
             if specific_segment in all_csv_files:
                 files_to_process = [specific_segment]
@@ -1967,95 +2030,71 @@ class Process:
             if column_name == timestamp_col: continue
 
             column_data = data[column_name].dropna()
-            is_attention = any(p in column_name.lower() for p in attention_patterns)
-            numeric_signal = pd.to_numeric(column_data, errors="coerce").dropna()
-            if len(numeric_signal) < 10: continue
-
+            # Check if column is in attention list
+            attention_list = control.get("attention_list", []) if control else []
+            is_attention = any(p in column_name for p in attention_list)
+            
             chosen_freq = 0.0
             chosen_amp = 0.0
-            method_used = "NONE"
 
             if is_attention:
+                # STRICT PSD LOGIC
                 try:
+                    # Preparations
                     sig_raw = numeric_signal.to_numpy(dtype=float)
                     sig_detrended = detrend(sig_raw)
-                    nyq = 0.5 * sampling_rate
-                    actual_lowcut = 0.2
-                    actual_highcut = min(20.0, nyq * 0.95)
                     
-                    if len(sig_detrended) > 31:
-                        b, a = butter(4, [actual_lowcut/nyq, actual_highcut/nyq], btype='band')
-                        sig_clean = filtfilt(b, a, sig_detrended)
-                    else:
-                        sig_clean = sig_detrended
+                    # Welch PSD
+                    nperseg = int(sampling_rate * 20)
+                    f, Pxx = welch(sig_detrended, fs=sampling_rate, nperseg=nperseg)
 
-                    vsi_rms = self.calculate_vsi_corrected(sig_clean, sampling_rate, vsi_min_freq=0.1)
-                    nperseg = min(int(sampling_rate * 20), len(sig_clean))
-                    f, Pxx = welch(sig_clean, fs=sampling_rate, nperseg=nperseg, noverlap=int(nperseg * 0.75),
-                                   window="hann", scaling="density")
-
-                    valid_full_spectrum = (f >= 0.1) & (f <= actual_highcut)
-                    f_v = f[valid_full_spectrum]
-                    Pxx_v = Pxx[valid_full_spectrum]
+                    # Mask for valid range based on control.json config
+                    min_f, max_f = self.get_column_freq_range(column_name, mode_cfg)
+                    valid_mask = (f >= min_f) & (f <= max_f)
+                    f_v = f[valid_mask]
+                    Pxx_v = Pxx[valid_mask]
 
                     if len(f_v) > 0:
-                        noise_floor = np.median(Pxx_v)
-                        prominence_db_min, snr_db_min = 6.0, 5.0
-                        height_threshold = noise_floor * 5.0
-                        prom_thresh = noise_floor * (10 ** (6.0/10.0))
+                        # Calculate Spectral Energy
+                        try:
+                            from scipy.integrate import trapezoid
+                        except ImportError:
+                            from numpy import trapz as trapezoid
+                            
+                        spectral_energy = trapezoid(Pxx_v, f_v)
                         
-                        pid_c, _ = find_peaks(Pxx_v, prominence=prom_thresh, height=height_threshold, width=1)
-                        peaks = []
-                        for i in pid_c:
-                            current_f = f_v[i]
-                            prominence_db = self.calculate_peak_prominence_db(Pxx_v, i)
-                            mask_noise = (f_v >= current_f - 0.5) & (f_v <= current_f + 0.5)
-                            local_noise = np.median(Pxx_v[mask_noise])
-                            if local_noise > 0:
-                                snr_db = 10 * np.log10(Pxx_v[i]/local_noise)
-                                fwhm = self.calculate_fwhm(Pxx_v, i, f_v)
-                                fwhm_bins = fwhm / (f_v[1]-f_v[0]) if fwhm and len(f_v)>1 else None
-                                if snr_db >= 5.0 and prominence_db >= 6.0 and (not fwhm_bins or fwhm_bins >= 2.0):
-                                    peaks.append((current_f, Pxx_v[i], snr_db))
+                        # Use spectral_energy as the "frequency" value
+                        chosen_freq = spectral_energy
+                        chosen_amp = np.nan
+                        
+                        if verbose: print(f"   🎯 PSD Energy for {column_name}: {chosen_freq:.4e}")
 
-                        if peaks:
-                            peaks.sort(key=lambda x: x[2], reverse=True)
-                            chosen_peak = peaks[0]
-                            chosen_freq, chosen_amp = float(chosen_peak[0]), float(chosen_peak[1])
-                            method_used = "PSD"
-                            if save_plots and MATPLOTLIB_AVAILABLE:
-                                self.save_psd_plot(column_name, f_v, Pxx_v, chosen_peak, peaks, filename, 0.1, actual_highcut, vsi_rms, mode_code, batch_number)
+                        # Plotting logic
+                        if save_plots and MATPLOTLIB_AVAILABLE:
+                            self.save_psd_plot(column_name, f_v, Pxx_v, None, [], filename, min_f, max_f, 0.0, mode_code, batch_number)
+                
                 except Exception as e:
                     if verbose: print(f"   ⚠️ PSD failed for {column_name}: {e}")
 
-                if chosen_freq == 0.0:
-                    method_used = "FFT (Fallback)"
-                    skip_dc = True
-                else:
-                    skip_dc = False
             else:
-                method_used = "FFT"
-                skip_dc = False
-
-            if method_used.startswith("FFT"):
+                # STRICT FFT LOGIC
                 try:
                     sig_fft = numeric_signal.to_numpy(dtype=float)
                     sig_fft = detrend(sig_fft)
                     n_len = len(sig_fft)
                     fft_values = np.fft.fft(sig_fft)
-                    # Take only the first half (positive frequencies)
                     freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)[:n_len//2]
                     magnitude = np.abs(fft_values)[:n_len//2] / n_len
                     
-                    if skip_dc: 
-                        freqs = freqs[1:]; magnitude = magnitude[1:]
-                    
                     minf, maxf = self.get_column_freq_range(column_name, mode_cfg)
                     mask = (freqs >= minf) & (freqs <= maxf)
+
                     if any(mask):
                         idx = np.argmax(magnitude[mask])
                         chosen_freq, chosen_amp = float(freqs[mask][idx]), float(magnitude[mask][idx])
-                        if verbose: print(f"   📍 Peak found for {column_name} ({method_used}): {chosen_freq:.3f} Hz")
+                        
+                        if verbose: print(f"   📍 FFT Peak for {column_name}: {chosen_freq:.3f} Hz")
+                        
                         if save_plots and MATPLOTLIB_AVAILABLE:
                             self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
                                                output_timestamp, minf, maxf, mode_code, batch_number)
