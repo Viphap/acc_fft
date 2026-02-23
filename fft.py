@@ -1982,80 +1982,114 @@ class Process:
 
     def _compute_psd(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, save_plots=True, verbose=False, mode_code=None, batch_number=None):
         """
-        Compute Spectral Energy using the user-defined strategy.
-        Returns (dominant_frequency, spectral_energy).
+        Compute Spectral Energy using the exact plots/fft.py strategy.
         """
         try:
-            # Preparations
-            sig_raw = column_data.to_numpy(dtype=float)
-            sig_detrended = detrend(sig_raw)
+            # Prepare signal
+            sig = column_data.to_numpy(dtype=float)
             
-            # Welch PSD
+            sig_clean = detrend(sig)
             target_nperseg = int(sampling_rate * 20)
-            if len(sig_detrended) < target_nperseg:
-                target_nperseg = len(sig_detrended)
+            if len(sig_clean) < target_nperseg:
+                target_nperseg = len(sig_clean)
                 
-            f, Pxx = welch(sig_detrended, fs=sampling_rate, nperseg=target_nperseg)
+            f, psd = welch(sig_clean, fs=sampling_rate, nperseg=target_nperseg)
+            
+            mask = (f >= min_freq) & (f <= max_freq)
+            if not any(mask):
+                 return 0.0, np.nan
+                
+            try:
+                from scipy.integrate import trapezoid
+            except ImportError:
+                from numpy import trapz as trapezoid
+                
+            spectral_energy = trapezoid(psd[mask], f[mask])
+            
+            if save_plots:
+                 # Minimal plot to visualize the energy
+                 try:
+                     # Calculate dominant freq just for plotting visualization
+                     peak_idx = np.argmax(psd[mask])
+                     dominant_freq = f[mask][peak_idx]
+                     self._save_psd_plot_simple(column_name, f, psd, mask, dominant_freq, spectral_energy, filename, mode_code, batch_number)
+                 except Exception:
+                     pass
 
-            # Mask for valid range based on control.json config
-            valid_mask = (f >= min_freq) & (f <= max_freq)
-            f_v = f[valid_mask]
-            Pxx_v = Pxx[valid_mask]
+            # User Request: Use spectral_energy as the "Frequency" value, set Amplitude to NaN
+            return spectral_energy, np.nan
 
-            if len(f_v) > 0:
-                # Calculate Spectral Energy
-                try:
-                    from scipy.integrate import trapezoid
-                except ImportError:
-                    from numpy import trapz as trapezoid
-                    
-                spectral_energy = trapezoid(Pxx_v, f_v)
-                
-                # Use spectral_energy as the "frequency" value
-                chosen_freq = spectral_energy
-                chosen_amp = np.nan
-                
-                if verbose: print(f"   🎯 PSD Energy for {column_name}: {chosen_freq:.4e}")
-
-                # Plotting logic
-                if save_plots and MATPLOTLIB_AVAILABLE:
-                    self.save_psd_plot(column_name, f_v, Pxx_v, None, [], filename, min_freq, max_freq, 0.0, mode_code, batch_number)
-                
-                return chosen_freq, chosen_amp
-            return None, None
-        
         except Exception as e:
-            if verbose: print(f"   ⚠️ PSD failed for {column_name}: {e}")
-            return None, None
+            if verbose: print(f"   ⚠️ Spectral Energy computation failed for {column_name}: {e}")
+            return 0.0, 0.0
+
+    def _save_psd_plot_simple(self, column_name, f, psd, mask, dom_freq, energy, filename, mode_code=None, batch_number=None):
+        """Save a simple PSD plot visualization matching plots/fft.py."""
+        if not MATPLOTLIB_AVAILABLE:
+            return
+            
+        plots_dir = os.path.join(self.in_dir, "plots")
+        os.makedirs(plots_dir, exist_ok=True)
+        timestamp_str = filename.replace('.csv', '').replace(' ', '_').replace(':', '-')
+        mode_suffix = f"_{mode_code}" if mode_code else ""
+        batch_suffix = f"_batch{batch_number}" if batch_number else ""
+        out_name = f"psd_{column_name}_{timestamp_str}{mode_suffix}{batch_suffix}.png"
+        filepath = os.path.join(plots_dir, out_name)
+        
+        try:
+            plt.figure(figsize=(10, 5))
+            plt.semilogy(f, psd, color='black', alpha=0.7, label='PSD')
+            # Highlight the integration band
+            plt.fill_between(f[mask], psd[mask], alpha=0.3, color='orange', label=f'Energy: {energy:.2e}')
+            plt.scatter(dom_freq, psd[mask][np.argmax(psd[mask])], color='red', zorder=5, label=f'Peak: {dom_freq:.2f}Hz')
+            
+            plt.title(f"Spectral Energy: {column_name}\nE={energy:.4e} | Time: {timestamp_str}")
+            plt.xlabel("Frequency (Hz)")
+            plt.ylabel("PSD")
+            plt.grid(True, which='both', alpha=0.3)
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(filepath, dpi=100)
+            plt.close()
+        except Exception:
+            pass
 
     def _compute_fft(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, output_timestamp, save_plots=True, verbose=False, mode_code=None, batch_number=None):
         """
-        Compute FFT logic.
+        Compute FFT logic exactly matching plots/fft.py.
         """
         try:
-            sig_fft = column_data.to_numpy(dtype=float)
-            sig_fft = sig_fft - np.mean(sig_fft)
-            n_len = len(sig_fft)
-            fft_values = np.fft.fft(sig_fft)
-            freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)
-            magnitude = np.abs(fft_values) / n_len
+            signal = column_data.to_numpy(dtype=float)
+            detrended_signal = signal - np.mean(signal)
+            n = len(detrended_signal)
+            fft_result = np.fft.fft(detrended_signal)
+            freq = np.fft.fftfreq(n, d=1 / sampling_rate)
+            amplitudes = np.abs(fft_result) / n
             
-            pos_mask = freqs >= 0
-            freqs = freqs[pos_mask]
-            magnitude = magnitude[pos_mask]
+            # Keep positive frequencies
+            pos_mask = freq >= 0
+            freq_pos = freq[pos_mask]
+            amplitudes_pos = amplitudes[pos_mask]
             
-            mask = (freqs >= min_freq) & (freqs <= max_freq)
+            if min_freq is not None and max_freq is not None:
+                mask = (freq_pos >= min_freq) & (freq_pos <= max_freq)
+                filtered_freq = freq_pos[mask]
+                filtered_amplitudes = amplitudes_pos[mask]
+            else:
+                filtered_freq = freq_pos
+                filtered_amplitudes = amplitudes_pos
 
-            if any(mask):
-                idx = np.argmax(magnitude[mask])
-                chosen_freq, chosen_amp = float(freqs[mask][idx]), float(magnitude[mask][idx])
+            if len(filtered_amplitudes) > 0:
+                max_amplitude_idx = np.argmax(filtered_amplitudes)
+                chosen_freq = filtered_freq[max_amplitude_idx]
+                chosen_amp = filtered_amplitudes[max_amplitude_idx]
                 
                 if verbose: print(f"   📍 FFT Peak for {column_name}: {chosen_freq:.3f} Hz")
                 
                 if save_plots and MATPLOTLIB_AVAILABLE:
-                    self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
+                    self.save_fft_plot(column_name, freq_pos, amplitudes_pos, chosen_freq, chosen_amp, 
                                        output_timestamp, min_freq, max_freq, mode_code, batch_number)
-                return chosen_freq, chosen_amp
+                return float(chosen_freq), float(chosen_amp)
             return None, None
         except Exception as e:
             if verbose: print(f"   ⚠️ FFT failed for {column_name}: {e}")
@@ -2111,9 +2145,8 @@ class Process:
             if column_name == timestamp_col: continue
 
             column_data = data[column_name].dropna()
-            # Check if column is in attention list
-            attention_list = control.get("attention_list", []) if control else []
-            is_attention = any(p in column_name for p in attention_list)
+            # Check if column is in attention list (mode_attention)
+            is_attention = any(p in str(column_name).lower() for p in attention_patterns) if attention_patterns else False
             
             chosen_freq = 0.0
             chosen_amp = 0.0
