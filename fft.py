@@ -1980,6 +1980,87 @@ class Process:
 
         return None, file_reports
 
+    def _compute_psd(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, save_plots=True, verbose=False, mode_code=None, batch_number=None):
+        """
+        Compute Spectral Energy using the user-defined strategy.
+        Returns (dominant_frequency, spectral_energy).
+        """
+        try:
+            # Preparations
+            sig_raw = column_data.to_numpy(dtype=float)
+            sig_detrended = detrend(sig_raw)
+            
+            # Welch PSD
+            target_nperseg = int(sampling_rate * 20)
+            if len(sig_detrended) < target_nperseg:
+                target_nperseg = len(sig_detrended)
+                
+            f, Pxx = welch(sig_detrended, fs=sampling_rate, nperseg=target_nperseg)
+
+            # Mask for valid range based on control.json config
+            valid_mask = (f >= min_freq) & (f <= max_freq)
+            f_v = f[valid_mask]
+            Pxx_v = Pxx[valid_mask]
+
+            if len(f_v) > 0:
+                # Calculate Spectral Energy
+                try:
+                    from scipy.integrate import trapezoid
+                except ImportError:
+                    from numpy import trapz as trapezoid
+                    
+                spectral_energy = trapezoid(Pxx_v, f_v)
+                
+                # Use spectral_energy as the "frequency" value
+                chosen_freq = spectral_energy
+                chosen_amp = np.nan
+                
+                if verbose: print(f"   🎯 PSD Energy for {column_name}: {chosen_freq:.4e}")
+
+                # Plotting logic
+                if save_plots and MATPLOTLIB_AVAILABLE:
+                    self.save_psd_plot(column_name, f_v, Pxx_v, None, [], filename, min_freq, max_freq, 0.0, mode_code, batch_number)
+                
+                return chosen_freq, chosen_amp
+            return None, None
+        
+        except Exception as e:
+            if verbose: print(f"   ⚠️ PSD failed for {column_name}: {e}")
+            return None, None
+
+    def _compute_fft(self, sampling_rate, column_data, min_freq, max_freq, filename, column_name, output_timestamp, save_plots=True, verbose=False, mode_code=None, batch_number=None):
+        """
+        Compute FFT logic.
+        """
+        try:
+            sig_fft = column_data.to_numpy(dtype=float)
+            sig_fft = sig_fft - np.mean(sig_fft)
+            n_len = len(sig_fft)
+            fft_values = np.fft.fft(sig_fft)
+            freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)
+            magnitude = np.abs(fft_values) / n_len
+            
+            pos_mask = freqs >= 0
+            freqs = freqs[pos_mask]
+            magnitude = magnitude[pos_mask]
+            
+            mask = (freqs >= min_freq) & (freqs <= max_freq)
+
+            if any(mask):
+                idx = np.argmax(magnitude[mask])
+                chosen_freq, chosen_amp = float(freqs[mask][idx]), float(magnitude[mask][idx])
+                
+                if verbose: print(f"   📍 FFT Peak for {column_name}: {chosen_freq:.3f} Hz")
+                
+                if save_plots and MATPLOTLIB_AVAILABLE:
+                    self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
+                                       output_timestamp, min_freq, max_freq, mode_code, batch_number)
+                return chosen_freq, chosen_amp
+            return None, None
+        except Exception as e:
+            if verbose: print(f"   ⚠️ FFT failed for {column_name}: {e}")
+            return None, None
+
     def _process_single_segment_psd(self, filename, sampling_rate, mode_cfg, save_plots, 
                                    control, mode_code, batch_number, attention_patterns, verbose=True):
         """Helper to process a single segment for PSD/FFT analysis."""
@@ -2039,67 +2120,23 @@ class Process:
 
             if is_attention:
                 # STRICT PSD LOGIC
-                try:
-                    # Preparations
-                    sig_raw = numeric_signal.to_numpy(dtype=float)
-                    sig_detrended = detrend(sig_raw)
-                    
-                    # Welch PSD
-                    nperseg = int(sampling_rate * 20)
-                    f, Pxx = welch(sig_detrended, fs=sampling_rate, nperseg=nperseg)
-
-                    # Mask for valid range based on control.json config
-                    min_f, max_f = self.get_column_freq_range(column_name, mode_cfg)
-                    valid_mask = (f >= min_f) & (f <= max_f)
-                    f_v = f[valid_mask]
-                    Pxx_v = Pxx[valid_mask]
-
-                    if len(f_v) > 0:
-                        # Calculate Spectral Energy
-                        try:
-                            from scipy.integrate import trapezoid
-                        except ImportError:
-                            from numpy import trapz as trapezoid
-                            
-                        spectral_energy = trapezoid(Pxx_v, f_v)
-                        
-                        # Use spectral_energy as the "frequency" value
-                        chosen_freq = spectral_energy
-                        chosen_amp = np.nan
-                        
-                        if verbose: print(f"   🎯 PSD Energy for {column_name}: {chosen_freq:.4e}")
-
-                        # Plotting logic
-                        if save_plots and MATPLOTLIB_AVAILABLE:
-                            self.save_psd_plot(column_name, f_v, Pxx_v, None, [], filename, min_f, max_f, 0.0, mode_code, batch_number)
-                
-                except Exception as e:
-                    if verbose: print(f"   ⚠️ PSD failed for {column_name}: {e}")
+                min_f, max_f = self.get_column_freq_range(column_name, mode_cfg)
+                freq_val, amp_val = self._compute_psd(
+                    sampling_rate, column_data, min_f, max_f, 
+                    filename, column_name, save_plots, verbose, mode_code, batch_number
+                )
+                if freq_val is not None:
+                    chosen_freq, chosen_amp = freq_val, amp_val
 
             else:
                 # STRICT FFT LOGIC
-                try:
-                    sig_fft = numeric_signal.to_numpy(dtype=float)
-                    sig_fft = detrend(sig_fft)
-                    n_len = len(sig_fft)
-                    fft_values = np.fft.fft(sig_fft)
-                    freqs = np.fft.fftfreq(n_len, d=1/sampling_rate)[:n_len//2]
-                    magnitude = np.abs(fft_values)[:n_len//2] / n_len
-                    
-                    minf, maxf = self.get_column_freq_range(column_name, mode_cfg)
-                    mask = (freqs >= minf) & (freqs <= maxf)
-
-                    if any(mask):
-                        idx = np.argmax(magnitude[mask])
-                        chosen_freq, chosen_amp = float(freqs[mask][idx]), float(magnitude[mask][idx])
-                        
-                        if verbose: print(f"   📍 FFT Peak for {column_name}: {chosen_freq:.3f} Hz")
-                        
-                        if save_plots and MATPLOTLIB_AVAILABLE:
-                            self.save_fft_plot(column_name, freqs[mask], magnitude[mask], chosen_freq, chosen_amp, 
-                                               output_timestamp, minf, maxf, mode_code, batch_number)
-                except Exception as e:
-                    if verbose: print(f"   ⚠️ FFT failed for {column_name}: {e}")
+                min_f, max_f = self.get_column_freq_range(column_name, mode_cfg)
+                freq_val, amp_val = self._compute_fft(
+                    sampling_rate, column_data, min_f, max_f,
+                    filename, column_name, output_timestamp, save_plots, verbose, mode_code, batch_number
+                )
+                if freq_val is not None:
+                    chosen_freq, chosen_amp = freq_val, amp_val
 
             if column_name not in current_file_results:
                 current_file_results[column_name] = {'frequency': {output_timestamp: chosen_freq}, 'amplitude': {output_timestamp: chosen_amp}}
@@ -2357,26 +2394,14 @@ class Process:
 
             min_freq, max_freq = self.get_column_freq_range(column_name, mode_cfg)
             
-            try:
-                column_data_detrended = column_data - column_data.mean()
-                n = len(column_data_detrended)
-                fft_values = np.fft.fft(column_data_detrended)
-                freqs = np.fft.fftfreq(n, d=1/sampling_rate)[: n//2]
-                magnitude = np.abs(fft_values)[: n//2] / n
-                
-                mask = (freqs >= min_freq) & (freqs <= max_freq)
-                if any(mask):
-                    peak_idx = np.argmax(magnitude[mask])
-                    dominant_freq, dominant_amplitude = freqs[mask][peak_idx], magnitude[mask][peak_idx]
-                    
-                    if column_name not in current_segment_results:
-                        current_segment_results[column_name] = {'frequency': {output_timestamp: dominant_freq}, 'amplitude': {output_timestamp: dominant_amplitude}}
-                    
-                    if save_plots and MATPLOTLIB_AVAILABLE:
-                        self.save_fft_plot(column_name, freqs[mask], magnitude[mask], dominant_freq, dominant_amplitude, 
-                                           output_timestamp, min_freq, max_freq, mode_code, batch_number)
-            except Exception:
-                continue
+            dominant_freq, dominant_amplitude = self._compute_fft(
+                sampling_rate, column_data, min_freq, max_freq,
+                filename, column_name, output_timestamp, save_plots, verbose, mode_code, batch_number
+            )
+            
+            if dominant_freq is not None:
+                if column_name not in current_segment_results:
+                    current_segment_results[column_name] = {'frequency': {output_timestamp: dominant_freq}, 'amplitude': {output_timestamp: dominant_amplitude}}
                 
         return output_timestamp, current_segment_results
 
@@ -2607,9 +2632,11 @@ class Process:
 if __name__ == "__main__":
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='Standalone Process Module - Process FFT data from raw files')
+    parser.add_argument('command', nargs='?', default=None, choices=['reprocess'], help='Command to run (e.g. reprocess)')
     parser.add_argument('--config', type=str, default='control.json',
                         help='Path to control.json file (default: control.json)')
-    # Removed interval mode as it's now handled by reprocess_all setting
+    parser.add_argument('--start', type=str, help='Start time for reprocessing (YYYYMMDD or YYYY-MM-DD HH:MM:SS)')
+    parser.add_argument('--end', type=str, help='End time for reprocessing (YYYYMMDD or YYYY-MM-DD HH:MM:SS)')
 
     args = parser.parse_args()
 
@@ -2642,6 +2669,22 @@ if __name__ == "__main__":
     print(f"   🎯 Modes to process: {modes_to_process}")
 
     print(f"⚙️ PROCESS MODE: Processing files based on reprocess_all setting")
+
+    if args.command == 'reprocess':
+        control['reprocess_all'] = True
+        if args.start or args.end:
+            def format_dt(dt_str, is_end=False):
+                if not dt_str: return None
+                if len(dt_str) == 8 and dt_str.isdigit():
+                    return f"{dt_str[0:4]}-{dt_str[4:6]}-{dt_str[6:8]} {'23:59:59' if is_end else '00:00:00'}"
+                elif len(dt_str) == 10 and '-' in dt_str:
+                    return f"{dt_str} {'23:59:59' if is_end else '00:00:00'}"
+                return dt_str
+                
+            control["reprocess_time_range"] = {
+                "start": format_dt(args.start, is_end=False),
+                "end": format_dt(args.end, is_end=True)
+            }
 
     # Check if we should run in batch mode (controlled by n_batches > 0)
     n_batches = control.get("n_batches", 1)
