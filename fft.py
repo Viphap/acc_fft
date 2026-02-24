@@ -81,6 +81,47 @@ class Process:
         trend = pd.Series(sig).rolling(window=window, center=True, min_periods=1).median()
         return sig - trend, trend
 
+    def fast_robust_detrend_fixed(self, data, cutoff_freq=0.01, sampling_rate=100.0):
+        """
+        Sử dụng bộ lọc Butterworth HPF bậc 2 với kỹ thuật Padding phản chiếu
+        để xử lý triệt để hiện tượng vểnh đuôi dữ liệu.
+        """
+        import pandas as pd
+        import scipy.signal as signal
+        
+        y = np.asarray(data)
+        # Xử lý giá trị trống (NaN) bằng nội suy
+        y = pd.Series(y).ffill().bfill().values
+
+        # Kỹ thuật Padding (Đệm biên): Phản chiếu dữ liệu ở hai đầu (Reflect)
+        # Giúp bộ lọc ổn định ngay từ điểm đầu và không bị vẹo ở điểm cuối
+        pad_len = min(len(y) // 4, int(sampling_rate * 20))
+        y_padded = np.pad(y, (pad_len, pad_len), mode='reflect')
+
+        # Thiết kế bộ lọc SOS (Second-Order Sections) - Bậc 2 bám đuôi tốt hơn bậc 1
+        sos = signal.butter(2, cutoff_freq, 'hp', fs=sampling_rate, output='sos')
+
+        # Lọc 2 chiều (Zero-phase) trên dữ liệu đã đệm
+        corrected_padded = signal.sosfiltfilt(sos, y_padded)
+
+        # Cắt bỏ phần đệm, lấy lại độ dài gốc
+        return corrected_padded[pad_len:-pad_len]
+
+    def is_drift_significant(self, data, threshold=0.03):
+        """
+        So sánh sự chênh lệch mức nền giữa đầu và cuối dữ liệu.
+        Nếu vượt quá ngưỡng (threshold) so với biên độ thì xác định là bị Drift.
+        """
+        chunk_size = min(len(data) // 10, 1000)
+        head_mean = np.mean(data[:chunk_size])
+        tail_mean = np.mean(data[-chunk_size:])
+
+        total_diff = abs(head_mean - tail_mean)
+        amplitude = np.max(data) - np.min(data)
+
+        if amplitude == 0: return False
+        return (total_diff / amplitude) > threshold
+
     def smooth_psd(self, Pxx, window=5):
         if window <= 1:
             return Pxx
@@ -1988,8 +2029,11 @@ class Process:
             # Prepare signal
             sig = column_data.to_numpy(dtype=float)
             
-            sig_clean = detrend(sig)
-            target_nperseg = int(sampling_rate * 20)
+            if self.is_drift_significant(sig):
+                sig_clean = self.fast_robust_detrend_fixed(sig, cutoff_freq=0.01, sampling_rate=sampling_rate)
+            else:
+                sig_clean = detrend(sig)
+            target_nperseg = 4096
             if len(sig_clean) < target_nperseg:
                 target_nperseg = len(sig_clean)
                 
@@ -2060,7 +2104,11 @@ class Process:
         """
         try:
             signal = column_data.to_numpy(dtype=float)
-            detrended_signal = signal - np.mean(signal)
+            
+            if self.is_drift_significant(signal):
+                detrended_signal = self.fast_robust_detrend_fixed(signal, cutoff_freq=0.02, sampling_rate=sampling_rate)
+            else:
+                detrended_signal = signal - np.mean(signal)
             n = len(detrended_signal)
             fft_result = np.fft.fft(detrended_signal)
             freq = np.fft.fftfreq(n, d=1 / sampling_rate)
